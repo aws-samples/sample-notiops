@@ -168,11 +168,14 @@ export interface HealthEventDetail {
 }
 
 /** 拉单个 Health 事件的完整详情(渐进式加载:点"显示完整通知"/深入调查时)。 */
-export async function getHealthEventDetail(arn: string): Promise<HealthEventDetail | null> {
+/** `account` = 事件所属账号（空 = 部署账号）。**必须带上**（2026-11-05 审查 A-1）：成员账号的事件
+ *  用部署账号凭证取不到详情，BFF 按它换凭证（或走 org 接口）。 */
+export async function getHealthEventDetail(arn: string, account = ""): Promise<HealthEventDetail | null> {
   const s = await signedClient();
   if (!s) return null;
   try {
-    const r = await s.aws.fetch(`${s.base}/health/event?arn=${encodeURIComponent(arn)}`, { headers: { "x-notiops-id-token": s.idToken } });
+    const qs = `arn=${encodeURIComponent(arn)}` + (account ? `&account=${encodeURIComponent(account)}` : "");
+    const r = await s.aws.fetch(`${s.base}/health/event?${qs}`, { headers: { "x-notiops-id-token": s.idToken } });
     if (!r.ok) return null;
     return await r.json();
   } catch { return null; }

@@ -90,7 +90,8 @@ def route_line(locale: str, *, agent: str = "devops", usage=None) -> str:
     return i18n.t("router.agent_model", locale, model=model)
 
 
-def account_line(locale: str, *, account: str = "", deploy: str = "") -> str:
+def account_line(locale: str, *, account: str = "", deploy: str = "",
+                 mentioned: bool = False) -> str:
     """「问的哪个账号」那一段。拿不到具体账号号 → **空串**（调用方整段不拼）。
 
     `account` 空 = 部署账号（`platforms/common/im_types.py::ImMessage.account_id`
@@ -106,7 +107,12 @@ def account_line(locale: str, *, account: str = "", deploy: str = "") -> str:
     if not shown:
         return ""
     key = "router.account_deploy" if (dep and shown == dep) else "router.account"
-    return i18n.t(key, locale, account=shown)
+    line = i18n.t(key, locale, account=shown)
+    # `mentioned`（2026-11-05）：这一轮的账号是用户在这句话里点名的，不是会话的设置 ——
+    # 说出来，免得客户以为整个群已经切过去了。
+    if mentioned:
+        line += i18n.t("router.account_mentioned_suffix", locale)
+    return line
 
 
 def employee_line(locale: str, *, employee: str = "") -> str:
@@ -129,7 +135,7 @@ def employee_line(locale: str, *, employee: str = "") -> str:
 
 def usage_footer(locale: str, *, agent: str = "devops", usage=None,
                  account: str = "", deploy: str = "",
-                 employee: str = "") -> str:
+                 employee: str = "", account_mentioned: bool = False) -> str:
     """整条落款。段与段之间 `SEP`；第二段拿不到就自然消失（不留空的分隔符）。
 
     第二段是**互斥**的两种坐标，由 `agent` 决定，绝不同时出现：
@@ -145,7 +151,8 @@ def usage_footer(locale: str, *, agent: str = "devops", usage=None,
     parts = [route_line(locale, agent=agent, usage=usage)]
     second = (employee_line(locale, employee=employee)
               if agent == _AGENT_STAROPS
-              else account_line(locale, account=account, deploy=deploy))
+              else account_line(locale, account=account, deploy=deploy,
+                                mentioned=account_mentioned))
     if second:
         parts.append(second)
     return SEP.join(parts)

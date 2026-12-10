@@ -498,7 +498,8 @@ class FeishuCaps(Caps):
             msg.chat_id,
             im_cards.answer_card(ack, msg.locale, state=state, elapsed=0,
                                  agent=agent, account=msg.account_id,
-                                 deploy=deploy_acct))
+                                 deploy=deploy_acct,
+                                 account_mentioned=msg.account_from_mention))
         card_message_id = im_cards.message_id_of(resp)
         live = None
         if card_message_id:
@@ -509,7 +510,7 @@ class FeishuCaps(Caps):
                     steps=kw["steps"], state=kw["state"], elapsed=kw["elapsed"],
                     report_url=kw["report_url"],
                     agent=agent, sources=extra["sources"], usage=extra["usage"],
-                    account=msg.account_id, deploy=deploy_acct,
+                    account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention,
                     employee=extra["employee"]),
                 update=lambda payload: feishu_utils.update_card(
                     card_message_id, payload),
@@ -636,7 +637,7 @@ class FeishuCaps(Caps):
         card = im_cards.answer_card(body, msg.locale, report_url=report_url,
                                    agent=agent, sources=extra["sources"],
                                    usage=extra["usage"],
-                                   account=msg.account_id, deploy=deploy_acct,
+                                   account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention,
                                    employee=extra["employee"])
         resp = feishu_utils.send_card(msg.chat_id, card)
         if not im_cards.message_id_of(resp):
@@ -648,5 +649,5 @@ class FeishuCaps(Caps):
                          (resp or {}).get("code"))
             self.reply_text(msg, body + "\n\n" + im_cards.usage_footer(
                 msg.locale, agent=agent, usage=extra["usage"],
-                account=msg.account_id, deploy=deploy_acct,
+                account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention,
                 employee=extra["employee"]))

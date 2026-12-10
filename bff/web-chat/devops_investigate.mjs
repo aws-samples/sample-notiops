@@ -809,7 +809,8 @@ export async function deepInvestigationAvailability(accountId, { useCache = true
     const reason = String(e?.message || "unknown");
     // 只有"确定没有"才算不可用。其它异常（DDB 抖动、权限、超时）**放行** —— 宁可让用户
     // 点进去看到真实报错，也不要因为一次抖动把功能藏起来（和建案能力探测同一取舍）。
-    const definitive = reason === "no_local_agent_space" || reason === "account_not_onboarded_to_devops_agent";
+    const definitive = reason === "no_local_agent_space" || reason === "account_not_onboarded_to_devops_agent"
+      || reason === "account_disabled";   // 管理页停用了这个成员账号（审查 C-3）
     if (!definitive) return { available: true, probe_error: e?.name || "Error" };
     val = { available: false, reason };
   }

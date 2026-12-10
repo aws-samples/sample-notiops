@@ -179,30 +179,41 @@ def start_create(chat_id: str, raw_text: str, locale: str = "zh",
     if not chat_id:
         return
     locale = _normalize_locale(locale)
-    cap = support_logic.case_capability(account_id)
-    if not cap.get("ok"):
-        # 不发表单：这个账号这条路从头到尾不通,给出确切原因和出路。
-        feishu_utils.send_card(chat_id=chat_id, card=_info_card(
-            i18n.t("case.create.fail_title", locale,
-                   code=cap.get("code") or "Unavailable"),
-            support_logic.failure_hint(
-                support_logic.CaseResult(ok=False,
-                                        error_code=cap.get("code") or ""),
-                locale),
-            "red"))
-        return
-    initial_subject = _summarize_subject(raw_text)
     # 账号下拉的选项在**这里**解析（一次 GSI1 Query + 缓存过的部署账号号），不在卡片
     # 构造函数里 —— 渲染函数不碰 AWS，见 `_create_form_card` 的说明。多账号部署里
     # 客户可以直接在卡上改目标账号，不必先 `/account` 把整个群切过去。
+    # 2026-11-05：会话账号开不了案例时不再直接回红卡，回落到第一个开得了的已启用账号
+    # （`account_picker.choose_case_target`；单账号部署 / 会话账号本来就通时行为不变）。
     deploy = im_accounts.deploy_account_id()
-    account_options = account_picker.options(locale, deploy=deploy)
-    feishu_utils.send_card(chat_id=chat_id,
-                           card=_create_form_card(subject=initial_subject,
-                                                  locale=locale,
-                                                  account_id=account_id,
-                                                  account_options=account_options,
-                                                  deploy_account_id=deploy))
+    target = account_picker.choose_case_target(account_id, deploy=deploy, locale=locale)
+    if target.account is None:
+        cap = target.cap
+        if len(target.refusals) > 1:
+            body = account_picker.refusal_body(target, locale)
+            title = i18n.t("case.target.none_title", locale)
+        else:
+            # 单账号：与之前同一张卡（成因 + 出路），只多一条账号横幅说清是哪个账号。
+            body = support_logic.failure_hint(
+                support_logic.CaseResult(ok=False, error_code=cap.get("code") or ""),
+                locale)
+            title = i18n.t("case.create.fail_title", locale,
+                           code=cap.get("code") or "Unavailable")
+        card = _info_card(title, body, "red")
+        if len(target.refusals) <= 1:
+            card["body"]["elements"][:0] = _account_banner(account_id, locale)
+        feishu_utils.send_card(chat_id=chat_id, card=card)
+        return
+    initial_subject = _summarize_subject(raw_text)
+    # 面板里的「常用服务」下拉来自 Support 服务目录 —— 用默认选中那个账号的凭证去拉
+    # （计划闸门按调用方账号判，见 `case_classifier.catalog_account`）。
+    with case_classifier.catalog_account(target.account):
+        card = _create_form_card(subject=initial_subject, locale=locale,
+                                 account_id=target.account,
+                                 account_options=target.options,
+                                 deploy_account_id=deploy,
+                                 notice=account_picker.switch_notice(
+                                     target, locale, deploy=deploy))
+    feishu_utils.send_card(chat_id=chat_id, card=card)
 
 
 # Phrases users typically type to OPEN a case — when the input is just
@@ -1402,8 +1413,11 @@ def service_and_type_elements(locale: str) -> list[dict]:
 def _create_form_card(subject: str = "", locale: str = "zh",
                       account_id: str = "",
                       account_options: list[tuple[str, str]] | None = None,
-                      deploy_account_id: str = "") -> dict:
+                      deploy_account_id: str = "", notice: str = "") -> dict:
     """开案例表单卡。
+
+    `notice`：卡片最上面那一行说明（会话账号开不了案例、已回落到别的账号时，由
+    `account_picker.switch_notice` 给出）。空 = 不渲染，卡片与之前逐字相同。
 
     `account_id`（空 = 部署账号）：渲染这一刻的会话账号，即下拉的**默认选中项**，
     同时盖到每一颗按钮的 `case_account_id` 上。
@@ -1469,6 +1483,7 @@ def _create_form_card(subject: str = "", locale: str = "zh",
         },
         "body": {
             "elements": [
+                *([{"tag": "markdown", "content": notice}] if notice else []),
                 {"tag": "markdown",
                  "content": i18n.t("case.create.intro", locale)},
                 {"tag": "form",

@@ -286,6 +286,17 @@ export async function resolveTarget(accountId, opts = {}) {
   if (!cfg || !cfg.trigger_role_arn || !cfg.agent_space_id) {
     throw userError("account_not_onboarded_to_devops_agent");
   }
+  // 🔴 停用的成员账号不许再进（2026-11-05 审查 C-3）。管理员在「账户」页停用后（写
+  //    `da#.enabled=false`），看板与案例已经拒绝，DevOps 对话 / 直连调查 / skill 发布却照样
+  //    AssumeRole 进去 —— 停用没停干净。对照 `shared/devops_agent.py`、`xacct.mjs::credsFor`、
+  //    `support.mjs::_registryRoleArn` 都要求启用。
+  //    ⚠️ 只认**显式** `enabled === false` 与非 active 的 `onboarding_status`：老的 da# 行可能
+  //       没有 `enabled` 字段（手动回填那一代），按缺省当启用，免得一次升级把存量账号全挡掉。
+  //    `opts.allowDisabled`：管理员自己的测试 / 清理流程显式放行。
+  if (!opts.allowDisabled && (cfg.enabled === false
+      || (cfg.onboarding_status && cfg.onboarding_status !== "active"))) {
+    throw userError("account_disabled");
+  }
   if (opts.probeOnly) {
     return { agentSpaceId: cfg.agent_space_id, credentials: undefined, accountId: id,
              scope: "cross-payer", region: cfg.region || REGION, probeOnly: true };
@@ -435,7 +446,7 @@ export async function uploadSkillToDevopsAgent(skillId, { accountId = "", agentT
  * @returns {{ latest_version, notiops_tools: string[], statuses: Record<key, {published, uploaded_version?, asset_version?,
  *            updated_at?, marker?, stale?, reason?}> }}
  */
-export async function checkSkillDevopsStatus(skillId) {
+export async function checkSkillDevopsStatus(skillId, { visible = "*" } = {}) {
   const skill = await getSkill(skillId);
   if (!skill) throw userError("skill_not_found");
   const uploads = { ...(skill.devops_agent?.uploads || {}) };
@@ -444,6 +455,9 @@ export async function checkSkillDevopsStatus(skillId) {
   const missing = [];
   const { DevOpsAgentClient, GetAssetCommand } = await import("@aws-sdk/client-devops-agent");
   for (const [key, rec] of Object.entries(uploads)) {
+    // 受限用户看不到不可见账号的发布状态（审查 A-6）；`self` 是部署账号，恒可见。
+    const recAcct = key === "self" ? "" : String(rec?.account_id || key);
+    if (recAcct && visible !== "*" && !(visible && visible.has && visible.has(recAcct))) continue;
     if (!rec?.asset_id) { statuses[key] = { published: false, reason: "not_uploaded" }; continue; }
     try {
       const target = await resolveTarget(key === "self" ? "" : (rec.account_id || key));
@@ -505,7 +519,7 @@ export async function removeSkillFromDevopsAgent(skillId, { accountId = "" } = {
 
 /** 列出可作为上传目标的账号：本部署账号（若有本地 Agent Space）+ 所有已接入 DevOps Agent
  * 的成员账号（da# 记录 status=active）。供前端「上传到哪个 Agent Space」下拉。 */
-export async function listDevopsAgentTargets() {
+export async function listDevopsAgentTargets({ visible = "*" } = {}) {
   const targets = [];
   // env 缺失时也别把本账号漏掉 —— 账号里有 Agent Space 就该能选（见 localAgentSpaceId）。
   const selfSpace = await localAgentSpaceId();
@@ -523,6 +537,10 @@ export async function listDevopsAgentTargets() {
     }));
     for (const it of r.Items || []) {
       if (it.onboarding_status !== "active" || !it.agent_space_id) continue;
+      // 停用的不列（审查 C-3）；受限用户只列可见账号（审查 A-6：以前把所有 da# 账号号和
+      // space id 都给了有 nav:skills 的人）。`visible` 由路由层传「部署账号 ∪ 可见成员」。
+      if (it.enabled === false) continue;
+      if (visible !== "*" && !(visible && visible.has && visible.has(String(it.account_id)))) continue;
       // 已作为 self 列出的不重复。按 account_id 或 agent_space_id **任一**命中即跳过。
       //
       // ⚠️ 两条都要留。`selfAccount()` 有 STS 兜底（2026-08-25 修）所以一般

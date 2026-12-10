@@ -14,6 +14,8 @@ export interface FullCapabilityNode {
   alwaysOn?: boolean;
   adminOnly?: boolean;
   responseKey?: string | string[];
+  /** 依赖的外部数据源在这套部署里没配（BFF 按 requiresEnv 判）。 */
+  unavailable?: boolean;
 }
 export interface RoleRec { name: string; permissions: string[]; preset?: boolean }
 export interface UserRec {
@@ -403,8 +405,22 @@ export async function fetchNotificationConfig(): Promise<{
 export async function putNotificationConfig(config: Partial<FeishuConfig>): Promise<{ message: string }> {
   return req("PUT", "/admin/notification-config", { platform: "feishu", config });
 }
-export async function testNotificationSend(chatId: string): Promise<{ success: boolean; message: string }> {
-  return req("POST", "/admin/notification-config/test", { platform: "feishu", chat_id: chatId });
+/** 「测试」的结果。`code` 是后端给的分类（`sent` / `missing_credentials` / `bad_credentials` /
+ *  `send_failed` / `bad_format`），前端据此给本地化文案；老 BFF 不给 → undefined，退回 `message`。 */
+export interface ImTestResult { success: boolean; message: string; code?: string }
+
+/**
+ * 飞书「测试」：用**表单里现在填的**凭证发一条测试消息（2026-11）。
+ *
+ * 🔴 原来只传 chat_id，后端读已保存的 secret —— 填完不保存就测，必回「not configured yet」，
+ *    顺序反了（客户要的是测通了再保存）。没动过的密钥框照常回传脱敏串，后端落回已保存的值，
+ *    合并规则与 PUT 一致：测的就是点「保存」会存的那组。
+ */
+export async function testNotificationSend(
+  chatId: string, config?: { app_id: string; app_secret: string },
+): Promise<ImTestResult> {
+  return req("POST", "/admin/notification-config/test",
+    { platform: "feishu", chat_id: chatId, ...(config ? { config } : {}) });
 }
 export async function putDingtalkConfig(config: Partial<DingtalkConfig>): Promise<{ message: string }> {
   return req("PUT", "/admin/notification-config", { platform: "dingtalk", config });
@@ -413,8 +429,11 @@ export async function putDingtalkConfig(config: Partial<DingtalkConfig>): Promis
  *  openConversationId、机制 3 要 staffId，两者都只能从回调报文里拿）。所以后端做的是
  *  换一次 access_token 验凭证，外加"填了自定义机器人地址就顺手推一条"。
  *  因此这个函数**没有 chatId 参数** —— 不是漏了。 */
-export async function testDingtalkSend(): Promise<{ success: boolean; message: string }> {
-  return req("POST", "/admin/notification-config/test", { platform: "dingtalk" });
+export async function testDingtalkSend(
+  config?: { app_key: string; app_secret: string; push_webhook_url: string },
+): Promise<ImTestResult> {
+  return req("POST", "/admin/notification-config/test",
+    { platform: "dingtalk", ...(config ? { config } : {}) });
 }
 export async function putSlackConfig(config: Partial<SlackConfig>): Promise<{ message: string }> {
   return req("PUT", "/admin/notification-config", { platform: "slack", config });
@@ -427,8 +446,11 @@ export async function putSlackConfig(config: Partial<SlackConfig>): Promise<{ me
  *     Slack 后台保存 Request URL（那一步会立刻发一个 url_verification 过来）。所以
  *     `success: true` 只代表 bot token + scope 没问题，文案里会明确写清这一点。
  *  因此这个函数**没有参数** —— 不是漏了。 */
-export async function testSlackSend(): Promise<{ success: boolean; message: string }> {
-  return req("POST", "/admin/notification-config/test", { platform: "slack" });
+export async function testSlackSend(
+  config?: { bot_token: string; signing_secret: string },
+): Promise<ImTestResult> {
+  return req("POST", "/admin/notification-config/test",
+    { platform: "slack", ...(config ? { config } : {}) });
 }
 
 // ── 阿里云只读凭据（Admin「多云」板块;单个 secret notiops/aliyun-credentials）──
@@ -708,7 +730,10 @@ Promise<{ message: string; bedrock_api_key: BedrockKeyStatus }> {
  *  「已验证」的含义：api_key 模式下若 Key 为空，服务端会回退 IAM，那时绿勾与 Key 无关。 */
 export async function testLlmModel(body: { model_id: string; kind: ModelKind; region?: string;
                                            /** 用哪个 Bedrock 来源的凭证去验（不传 = 排在最前的那个）。 */
-                                           source?: "iam" | "api_key" }):
+                                           source?: "iam" | "api_key";
+                                           /** 还没保存的 Bedrock API Key（只在 `source: "api_key"` 时生效）——
+                                            *  「先测再存」：抽屉里填了就能测，不用先保存（2026-11）。 */
+                                           api_key?: string }):
 Promise<{ model_id: string; result: LlmProbeResult; latency_ms?: number; detail?: string;
           credential?: string }> {
   return req("POST", "/admin/llm-config/test", body);
@@ -773,6 +798,11 @@ export interface InspectionCrossAccountStatus {
      * 显示成「已关联 ✓」。
      */
     status: string;
+    /**
+     * 成员自己的巡检 space（判读真正派进去的那个，`da#.inspect_agent_space_id`）。
+     * `status` 为 `own-space` / `no-own-space` 时有意义（2026-11-05 多账号审查 C-5）。
+     */
+    ownSpaceId?: string;
     /** 模板固定命名，能推导 —— 不让客户手贴。 */
     expectedRoleArn: string;
   };

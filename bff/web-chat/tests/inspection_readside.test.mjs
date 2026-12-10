@@ -267,6 +267,57 @@ t("getFindings：without_judgment 只数还要处置的；excluded_by / judge_re
   }
 });
 
+// ── 2026-11 高负载页：AI 建议 / 日历 ────────────────────────────────────────
+{
+  const fs = await import("node:fs");
+  const url = new URL("../../../tests/fixtures/judgment_advice_cases.json", import.meta.url);
+  const { cases } = JSON.parse(fs.readFileSync(url, "utf8"));
+  for (const c of cases) {
+    t(`adviceOf（与 Python 同一份用例）：${c.name}`, () => {
+      const a = insp.adviceOf(c.body);
+      assert.deepEqual(a, { summary: c.summary, action: c.action, downtime: c.downtime });
+    });
+  }
+}
+t("ai_*：只在正文是本条自己的时候给（parse_failed 的原文可能是别的资源）", () => {
+  const body = "verdict: real_degradation\nsummary: CPU 92%\nrecommended_action:\n- action: 加索引\n  downtime: no\n";
+  const base = { SK: `${A}#r#rds#db#threshold_high#CPUUtilization`, da_body: body };
+  const ok = shapeFinding({ ...base, da_parse_status: "ok" }, TODAY);
+  assert.equal(ok.ai_action, "加索引");
+  assert.equal(ok.ai_summary, "CPU 92%");
+  assert.equal(ok.ai_downtime, "no");
+  for (const s of ["parse_failed", "partial", "missing_section"]) {
+    const bad = shapeFinding({ ...base, da_parse_status: s }, TODAY);
+    assert.equal(bad.ai_action, "", s);
+    assert.equal(bad.ai_summary, "", s);
+  }
+  assert.equal(shapeFinding({ SK: base.SK }, TODAY).ai_action, "");
+});
+t("runDaysOf：没跑 / 跑了 / 在跑 / 失败 / 试运行不算 / 接入前不算", () => {
+  const D1 = "2026-10-30", D2 = "2026-10-31", D3 = "2026-11-01";
+  const runs = [
+    { run_type: "high", run_date: D1, account_id: A, status: "success", mode: "official" },
+    // B 从 D2 才接入；D2 只有试运行（不算），D3 失败
+    { run_type: "high", run_date: D2, account_id: B, status: "success", mode: "dry_run" },
+    { run_type: "high", run_date: D3, account_id: B, status: "failed", mode: "official" },
+    { run_type: "high", run_date: D3, account_id: A, status: "running", mode: "" },
+    { run_type: "idle", run_date: D2, account_id: A, status: "success", mode: "official" },
+  ];
+  const out = insp.runDaysOf(runs, { runType: "high", accounts: [A, B], dates: [D1, D2, D3] });
+  assert.deepEqual(out[0], { date: D1, expected: 1, ran: 1, running: 0, failed: 0 });
+  // D2：A 应跑没跑（idle 那条不算）；B 只有试运行 → 还不算接入
+  assert.deepEqual(out[1], { date: D2, expected: 1, ran: 0, running: 0, failed: 0 });
+  assert.deepEqual(out[2], { date: D3, expected: 2, ran: 0, running: 1, failed: 1 });
+});
+t("runDaysOf：同一天原轮与补齐轮只算一次", () => {
+  const runs = [
+    { run_type: "high", run_date: "2026-11-01", account_id: A, backfill: 0, status: "success" },
+    { run_type: "high", run_date: "2026-11-01", account_id: A, backfill: 1, status: "failed" },
+  ];
+  const [d] = insp.runDaysOf(runs, { accounts: [A], dates: ["2026-11-01"] });
+  assert.deepEqual(d, { date: "2026-11-01", expected: 1, ran: 1, running: 0, failed: 0 });
+});
+
 await Promise.all(pending);
 if (fails.length) {
   console.error(`inspection_readside.test.mjs: ${pass} passed, ${fails.length} FAILED`);

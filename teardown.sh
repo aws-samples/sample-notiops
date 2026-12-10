@@ -168,7 +168,7 @@ detect_stackset_call_as
 #    teardown 后那张表带着 PITR 持续计费，且盘点/删除/清点四处循环全看不见它 ——
 #    notiops-inspection 就这样漏过一次，2026-09-04 实测删库时靠手工补删）。
 #    tests/test_teardown_retained_tables.py 把两边钉在一起，加表先加那边判据。
-TABLES_RETAINED=("notiops-config" "notiops-conversations" "notiops-web-chat" "notiops-inspection")
+TABLES_RETAINED=("notiops-config" "notiops-conversations" "notiops-web-chat" "notiops-inspection" "notiops-security")
 # ⚠️ 这个清单必须与 CDK 里 `new secretsmanager.Secret` 建的**每一个** secret 一一对应
 #    （现在是八个，全都 RemovalPolicy.DESTROY，见 infra/lib/notiops-backend-stack.ts）。
 #    少一个的后果不是「少删一个」，而是**下次装不上**：CFN 删 secret 只是把它排进

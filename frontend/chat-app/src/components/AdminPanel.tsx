@@ -40,8 +40,9 @@ import {
 } from "../api/admin";
 import type { MfaMode } from "../api/mfa";
 import ModelsView from "./models/ModelsView";
+import SecuritySettingsView from "./security/SecuritySettingsView";
 
-type Tab = "roles" | "users" | "groups" | "modules" | "accounts" | "lifecycle" | "notifications" | "models" | "aliyun";
+type Tab = "roles" | "users" | "groups" | "modules" | "accounts" | "lifecycle" | "security" | "notifications" | "models" | "aliyun";
 type TFn = (key: string) => string;
 const ADMIN_ROLE = "role:admin";
 /**
@@ -136,6 +137,8 @@ const NAV_ITEMS = [
   { key: "groups", group: "access", icon: <IconUsers size={16} /> },
   { key: "accounts", group: "cloud", icon: <IconOrg size={16} /> },
   { key: "lifecycle", group: "cloud", icon: <IconCalendarClock size={16} /> },
+  // 安全日报：委派管理员 / 门槛 / 账号范围。归「云环境」：配的是客户 AWS 组织里的安全服务。
+  { key: "security", group: "cloud", icon: <IconSecurity size={16} /> },
   // 「多云」归在「云环境」组而不是「系统」组:它配的是**客户另一朵云的账号**，
   // 与上面两项（AWS 成员账号、EOL 日期）是同一类「客户的云长什么样」，
   // 不是 NotiOps 自己的系统设置。
@@ -172,6 +175,10 @@ export default function AdminPanel({ mfaMode = null, mfaBlocked = false, mfaPend
   const [tab, setTab] = useState<Tab>("roles");
   const [caps, setCaps] = useState<FullCapabilityNode[]>([]);
   const [err, setErr] = useState("");
+  // 一键部署（方式 A）不建安全表：能力目录把 nav:security:findings 标成 unavailable，「安全服务」入口一起隐藏。
+  // 目录回来之前照常显示（BFF 的 /admin/security-services 在没有安全表时照样回 security_findings_unavailable）。
+  const navItems = caps.some((n) => n.key === "nav:security:findings" && n.unavailable)
+    ? NAV_VISIBLE.filter((it) => it.key !== "security") : NAV_VISIBLE;
 
   // 被两步验证门禁拦着时不发请求（发了也是一排 403），开启之后 mfaBlocked 变 false 再拉。
   useEffect(() => {
@@ -205,7 +212,7 @@ export default function AdminPanel({ mfaMode = null, mfaBlocked = false, mfaPend
         {NAV_GROUPS.map((g) => (
           <div key={g.key}>
             <div className="notif-side-group">{t(g.labelKey)}</div>
-            {NAV_VISIBLE.filter((it) => it.group === g.key).map((it) => (
+            {navItems.filter((it) => it.group === g.key).map((it) => (
               <button
                 key={it.key}
                 className={"notif-navitem" + (tab === it.key ? " active" : "")}
@@ -229,6 +236,7 @@ export default function AdminPanel({ mfaMode = null, mfaBlocked = false, mfaPend
           {tab === "modules" && <ModulesView />}
           {tab === "accounts" && <AccountsView />}
           {tab === "lifecycle" && <LifecycleView />}
+          {tab === "security" && <SecuritySettingsView />}
           {tab === "notifications" && <NotificationsView />}
           {tab === "models" && <ModelsView />}
           {tab === "aliyun" && <AliyunView />}
@@ -327,6 +335,29 @@ function SecretField({ platform, label, k, value, onChange, touched, setTouched,
  * ⚠️ 只挂**当前平台**那一个子组件（以及它自己的抽屉）。多个抽屉同时留在 DOM 里会撞
  *    `imd-webhook-url` 这个固定 id，而且「详细步骤」会出现好几份 —— 见 ImGuideDrawer 文件头。
  */
+/**
+ * 「测试」结果 → 界面上那一句（2026-11）。
+ *
+ * 🔴 测试现在用的是**表单里现在填的值**（没保存也能测）。测通了但还没保存时要补一句，
+ *    否则客户以为「测试通过 = 已经生效」，关掉页面就丢了。
+ * ⚠️ 认得出的 `code` 给本地化文案，其余照原样显示后端的 `message`（钉钉 / Slack 那几段
+ *    带 scope 清单、errcode 的长句，翻译会丢信息）。
+ */
+function imTestText(
+  r: { success: boolean; message: string; code?: string }, dirty: boolean,
+  t: (k: string) => string, missingKey: string,
+): { ok: boolean; text: string } {
+  let text = r.message;
+  if (r.code === "missing_credentials") text = t(missingKey);
+  else if (r.code === "sent") text = t("admin.notif.testSent");
+  else if (r.code === "bad_credentials") {
+    text = t("admin.notif.testBadCreds")
+      .replace("{detail}", r.message.replace(/^Feishu rejected the App ID \/ App Secret: /, ""));
+  }
+  if (r.success && dirty) text = `${text} ${t("admin.notif.testUnsaved")}`;
+  return { ok: r.success, text };
+}
+
 function NotificationsView() {
   const t = useT();
   const [platform, setPlatform] = useState<"feishu" | "dingtalk" | "slack">("feishu");
@@ -382,8 +413,9 @@ function FeishuNotifications() {
   const [touched, setTouched] = useState<TouchedMap>({
     app_secret: false, encrypt_key: false, verification_token: false,
   });
-  /** 服务端给的脱敏原值，用于「没动过 → 原样回传」。 */
-  const loaded = useRef({ app_secret: "", encrypt_key: "", verification_token: "" });
+  /** 服务端给的脱敏原值，用于「没动过 → 原样回传」；`app_id` / `chat_ids` 用来判「改了没保存」。 */
+  const loaded = useRef({ app_secret: "", encrypt_key: "", verification_token: "",
+    app_id: "", chat_ids: "" });
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<number | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -408,6 +440,8 @@ function FeishuNotifications() {
           app_secret: r.feishu.app_secret || "",
           encrypt_key: r.feishu.encrypt_key || "",
           verification_token: r.feishu.verification_token || "",
+          app_id: r.feishu.app_id || "",
+          chat_ids: r.feishu.notify_chat_ids || "",
         };
         setTouched({ app_secret: false, encrypt_key: false, verification_token: false });
         const ids = (r.feishu.notify_chat_ids || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -429,13 +463,19 @@ function FeishuNotifications() {
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { load({ silent: true }); }, []);
 
+  // 没动过的密钥框回传**服务端给的原值**（脱敏串 = 保持不变），不看框里现在是什么 ——
+  // 浏览器自动填充改不了任何一把钥匙。理由见 `touched` 的注释。保存与测试共用。
+  const keep = (k: "app_secret" | "encrypt_key" | "verification_token", cur: string) =>
+    touched[k] ? cur.trim() : loaded.current[k];
+  const chatIdsValue = chatIds.map((s) => s.trim()).filter(Boolean).join(",");
+  /** 表单里有没保存的改动。测通了之后据此提醒「还没保存」。
+   *  ⚠️ 是函数、在点击时才读 ref —— 渲染期间读 `loaded.current` 会被 react-hooks/refs 拦下。 */
+  const isDirty = () => appId.trim() !== loaded.current.app_id
+    || Object.values(touched).some(Boolean) || chatIdsValue !== loaded.current.chat_ids;
+
   const save = async () => {
     setSaving(true); setMsg(null);
     try {
-      // 没动过的密钥框回传**服务端给的原值**（脱敏串 = 保持不变），不看框里现在是什么 ——
-      // 浏览器自动填充改不了任何一把钥匙。理由见 `touched` 的注释。
-      const keep = (k: keyof typeof loaded.current, cur: string) =>
-        touched[k] ? cur.trim() : loaded.current[k];
       const r = await putNotificationConfig({
         app_id: appId.trim(),
         // trim:这三个值是从飞书控制台**复制**来的，粘贴时带上尾随空格/换行是常事，
@@ -443,7 +483,7 @@ function FeishuNotifications() {
         app_secret: keep("app_secret", appSecret),
         encrypt_key: keep("encrypt_key", encryptKey),
         verification_token: keep("verification_token", verifyToken),
-        notify_chat_ids: chatIds.map((s) => s.trim()).filter(Boolean).join(","),
+        notify_chat_ids: chatIdsValue,
       });
       setMsg({ ok: true, text: r.message || t("admin.notif.saved") });
       load(); // 重新拉取,让 secret 显示为脱敏形态
@@ -457,8 +497,11 @@ function FeishuNotifications() {
     if (!id) return;
     setTesting(idx); setMsg(null);
     try {
-      const r = await testNotificationSend(id);
-      setMsg({ ok: r.success, text: r.message });
+      // 🔴 用**表单里现在填的** App ID / App Secret 测（2026-11）。原来只传 chat_id、后端读
+      //    已保存的 secret，于是必须先保存才能测 —— 客户原话「和正常人类的交互逻辑是反过来的」。
+      const r = await testNotificationSend(id,
+        { app_id: appId.trim(), app_secret: keep("app_secret", appSecret) });
+      setMsg(imTestText(r, isDirty(), t, "admin.notif.testMissing"));
     } catch (e) {
       setMsg({ ok: false, text: String((e as Error)?.message || e) });
     } finally { setTesting(null); }
@@ -557,7 +600,7 @@ function DingtalkNotifications() {
   const [webhookUrl, setWebhookUrl] = useState("");
   const [touched, setTouched] = useState<TouchedMap>({ app_secret: false, push_webhook_url: false });
   /** 服务端给的脱敏原值，用于「没动过 → 原样回传」。理由与飞书那份逐字相同。 */
-  const loaded = useRef({ app_secret: "", push_webhook_url: "" });
+  const loaded = useRef({ app_secret: "", push_webhook_url: "", app_key: "" });
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -574,7 +617,8 @@ function DingtalkNotifications() {
         setAppSecret(d.app_secret || "");
         setPushUrl(d.push_webhook_url || "");
         setWebhookUrl(d.webhook_url || "");
-        loaded.current = { app_secret: d.app_secret || "", push_webhook_url: d.push_webhook_url || "" };
+        loaded.current = { app_secret: d.app_secret || "", push_webhook_url: d.push_webhook_url || "",
+          app_key: d.app_key || "" };
         setTouched({ app_secret: false, push_webhook_url: false });
       })
       .catch((e) => setMsg({ ok: false, text: String(e?.message || e) }))
@@ -583,11 +627,13 @@ function DingtalkNotifications() {
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { load({ silent: true }); }, []);   // 判据同飞书那份（同步路径上没有 setState）
 
+  const keep = (k: "app_secret" | "push_webhook_url", cur: string) =>
+    touched[k] ? cur.trim() : loaded.current[k];
+  const isDirty = () => appKey.trim() !== loaded.current.app_key || Object.values(touched).some(Boolean);
+
   const save = async () => {
     setSaving(true); setMsg(null);
     try {
-      const keep = (k: keyof typeof loaded.current, cur: string) =>
-        touched[k] ? cur.trim() : loaded.current[k];
       const r = await putDingtalkConfig({
         app_key: appKey.trim(),
         // trim:这两个值是从钉钉控制台**复制**来的，粘贴带尾随空格/换行是常事，
@@ -605,8 +651,12 @@ function DingtalkNotifications() {
   const test = async () => {
     setTesting(true); setMsg(null);
     try {
-      const r = await testDingtalkSend();
-      setMsg({ ok: r.success, text: r.message });
+      // 用表单里现在填的值测（2026-11），不用先保存。合并规则与保存一致。
+      const r = await testDingtalkSend({
+        app_key: appKey.trim(), app_secret: keep("app_secret", appSecret),
+        push_webhook_url: keep("push_webhook_url", pushUrl),
+      });
+      setMsg(imTestText(r, isDirty(), t, "admin.notif.dt.testMissing"));
     } catch (e) {
       setMsg({ ok: false, text: String((e as Error)?.message || e) });
     } finally { setTesting(false); }
@@ -711,11 +761,13 @@ function SlackNotifications() {
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { load({ silent: true }); }, []);   // 判据同另两个平台（同步路径上没有 setState）
 
+  const keep = (k: keyof typeof loaded.current, cur: string) =>
+    touched[k] ? cur.trim() : loaded.current[k];
+  const isDirty = () => Object.values(touched).some(Boolean);
+
   const save = async () => {
     setSaving(true); setMsg(null);
     try {
-      const keep = (k: keyof typeof loaded.current, cur: string) =>
-        touched[k] ? cur.trim() : loaded.current[k];
       // trim:两个值都是从 Slack 后台**复制**来的，粘贴带尾随空格/换行是常事。
       // bot token 带空格 → Slack 回 invalid_auth;signing secret 带空格 → 验签
       // 每次都 401，而 Slack 后台只说「URL 校验不通过」，两种症状都指不到真因。
@@ -733,8 +785,11 @@ function SlackNotifications() {
   const test = async () => {
     setTesting(true); setMsg(null);
     try {
-      const r = await testSlackSend();
-      setMsg({ ok: r.success, text: r.message });
+      // 用表单里现在填的值测（2026-11），不用先保存。合并规则与保存一致。
+      const r = await testSlackSend({
+        bot_token: keep("bot_token", botToken), signing_secret: keep("signing_secret", signingSecret),
+      });
+      setMsg(imTestText(r, isDirty(), t, "admin.notif.sl.testMissing"));
     } catch (e) {
       setMsg({ ok: false, text: String((e as Error)?.message || e) });
     } finally { setTesting(false); }
@@ -3057,6 +3112,28 @@ function InspectionCrossAccountSection({ accountId }: { accountId: string }) {
                   </button>
                 )}
               />
+              {/* 🔴 per-account（2026-11-05 多账号审查 C-5）：判读只派进**成员自己的**巡检 space
+                  （da#.inspect_agent_space_id）。BFF 据此回 own-space / no-own-space —— 这两种情况下
+                  部署账号 space 上的那个关联对判读没有作用，「一键关联」不给。 */}
+              {(mon?.status === "own-space" || mon?.status === "no-own-space") ? (
+                <StepRow
+                  n="②"
+                  label={t("admin.inspxacct.step2")}
+                  where={`${t("admin.inspxacct.inTarget")} ${accountId}`}
+                  whereColor="var(--blue)"
+                  ok={mon.status === "own-space"}
+                  statusText={mon.status === "own-space"
+                    ? `${t("admin.inspxacct.ownSpace")}${mon.ownSpaceId ? ` · ${mon.ownSpaceId}` : ""}`
+                    : t("admin.inspxacct.noOwnSpace")}
+                  statusColor={mon.status === "own-space" ? "var(--green)" : "var(--amber)"}
+                  action={(
+                    <button style={{ ...btnGhost, fontSize: 11, padding: "2px 9px" }}
+                      disabled={loading} onClick={() => void load()}>
+                      {t("admin.inspxacct.recheckBtn")}{loading ? " …" : ""}
+                    </button>
+                  )}
+                />
+              ) : (
               <StepRow
                 n="②"
                 label={t("admin.inspxacct.step2")}
@@ -3086,6 +3163,7 @@ function InspectionCrossAccountSection({ accountId }: { accountId: string }) {
                   </>
                 )}
               />
+              )}
 
               {/* ── ①缺失时的**唯一**下一步 ──
                   🔴 这里不给「生成部署链接」当主动作。采集角色现在合并进了

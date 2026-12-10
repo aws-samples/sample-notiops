@@ -127,22 +127,32 @@ def start_create(client, channel_id: str, raw_text: str,
     `platforms/feishu/app/case_flow.py::start_create` 同一套判据。
     """
     locale = _normalize_locale(locale)
-    cap = support_logic.case_capability(account_id)
-    if not cap.get("ok"):
-        # 不发按钮：这个账号这条路从头到尾不通，给出确切原因和出路。失败文案统一
+    # 2026-11-05：会话账号开不了案例时回落到第一个开得了的已启用账号，口径与飞书
+    # `start_create` 同一份（`account_picker.choose_case_target`）。
+    deploy = im_accounts.deploy_account_id()
+    target = account_picker.choose_case_target(account_id, deploy=deploy, locale=locale)
+    if target.account is None:
+        # 不发按钮：这条路从头到尾不通，给出确切原因和出路。失败文案统一
         # 走 `support_logic.failure_hint`，别在这里再维护一条 if 链。
+        cap = target.cap
+        if len(target.refusals) > 1:
+            body = (f"*{blocks.escape_mrkdwn(i18n.t('case.target.none_title', locale))}*\n"
+                    + account_picker.refusal_body(target, locale))
+        else:
+            body = i18n.t("case.create.fail_block", locale,
+                          code=cap.get("code") or "Unavailable",
+                          hint=blocks.escape_mrkdwn(support_logic.failure_hint(
+                              support_logic.CaseResult(
+                                  ok=False, error_code=cap.get("code") or ""),
+                              locale)))
         client.chat_postMessage(
             channel=channel_id, thread_ts=thread_ts or None,
             text=i18n.t("case.create.fail_text_short", locale),
-            blocks=[blocks.section(
-                i18n.t("case.create.fail_block", locale,
-                       code=cap.get("code") or "Unavailable",
-                       hint=blocks.escape_mrkdwn(support_logic.failure_hint(
-                           support_logic.CaseResult(
-                               ok=False, error_code=cap.get("code") or ""),
-                           locale))))],
+            blocks=[*_account_banner(account_id, locale), blocks.section(body)],
         )
         return
+    notice = account_picker.switch_notice(target, locale, deploy=deploy)
+    account_id = target.account
     initial_subject = _summarize_subject(raw_text)
     pm = _json.dumps({
         "channel_id": channel_id,
@@ -161,6 +171,7 @@ def start_create(client, channel_id: str, raw_text: str,
         channel=channel_id, thread_ts=thread_ts or None,
         text=i18n.t("case.create.opener.fallback_text", locale),
         blocks=[
+            *([blocks.context(blocks.escape_mrkdwn(notice))] if notice else []),
             blocks.section(i18n.t("case.create.opener.title", locale)),
             blocks.actions(
                 blocks.button(
@@ -450,13 +461,15 @@ def handle_action(action_id: str, body: dict, client) -> None:
             v = _json.loads(action_value or "{}")
         except Exception:
             v = {}
-        view = _build_create_view(
-            channel_id=v.get("channel_id", channel_id),
-            thread_ts=v.get("thread_ts", thread_ts),
-            initial_subject=v.get("initial_subject", ""),
-            locale=locale,
-            account_id=account_id,
-        )
+        # 常用服务下拉的目录用这张卡的目标账号去拉（见 `case_classifier.catalog_account`）。
+        with case_classifier.catalog_account(account_id):
+            view = _build_create_view(
+                channel_id=v.get("channel_id", channel_id),
+                thread_ts=v.get("thread_ts", thread_ts),
+                initial_subject=v.get("initial_subject", ""),
+                locale=locale,
+                account_id=account_id,
+            )
         try:
             client.views_open(trigger_id=trigger_id, view=view)
         except Exception as e:

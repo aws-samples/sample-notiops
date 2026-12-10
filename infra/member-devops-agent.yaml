@@ -457,6 +457,10 @@ Resources:
                   - aidevops:GetJournalRecord
                   - aidevops:CreateChat          # generate_mitigation（生成缓解方案）需要
                   - aidevops:SendMessage         # generate_mitigation 发消息需要
+                  # 「DevOps 对话」里 agent 挂起等人工批准时，BFF / IM 靠它提示「⏸️ 正在等待一次
+                  # 人工确认」（devops_chat.mjs / core/devops_chat.py）。部署账号侧的角色一直有，成员
+                  # 这边漏了 —— 成员账号的对话什么都不说，变更动作在后台卡住（2026-11-05 审查 C-4）。只读。
+                  - aidevops:ListPendingMessages
                   # 调查结论里的 **Mitigation plan** 区（对齐后台第 4 个 tab）的**退化**来源。
                   # 主来源是 journal 的 mitigation_summary_md（上面的 ListJournalRecords 已覆盖，
                   # 故已接入的成员账号无需更新栈也能拿到这一段）。只读；缺它不报错，代码里失败安全。
@@ -591,6 +595,20 @@ Resources:
                   - guardduty:GetFindingsStatistics
                   - guardduty:ListFindings
                   - guardduty:GetFindings
+                  # 安全日报（security_digest/）：这个账号是 GuardDuty / Inspector 委派管理员时，
+                  # 从这里读全组织的 findings；不是的话只用来识别「谁是委派管理员」。
+                  # 托管 ReadOnlyAccess 已覆盖这些（v192 实测），按惯例显式列出作兜底。全部只读。
+                  - guardduty:GetAdministratorAccount
+                  - guardduty:DescribeOrganizationConfiguration
+                  - guardduty:ListMembers
+                  - inspector2:GetDelegatedAdminAccount
+                  - inspector2:BatchGetAccountStatus
+                  - inspector2:ListMembers
+                  - inspector2:ListFindings
+                  - inspector2:ListFindingAggregations
+                  - organizations:DescribeOrganization
+                  - organizations:ListAccounts
+                  - organizations:ListDelegatedServicesForAccount
                   - backup:ListBackupJobs
                   - backup:ListBackupVaults
                   - backup:ListProtectedResources
@@ -633,6 +651,9 @@ Resources:
                   - cost-optimization-hub:GetRecommendation
                   - cost-optimization-hub:ListEnrollmentStatuses
                   - cost-optimization-hub:GetPreferences
+                  # FinOps 看板「潜在节省」（BFF potential_savings.mjs 用 ListRecommendationSummaries）。
+                  # 跨 Payer 成员按自己的凭证读自己的 COH（2026-11-05 多账号审查 C-1），缺它就是 AccessDenied。
+                  - cost-optimization-hub:ListRecommendationSummaries
                   - compute-optimizer:Get*
                   - compute-optimizer:Describe*
                   - budgets:ViewBudget

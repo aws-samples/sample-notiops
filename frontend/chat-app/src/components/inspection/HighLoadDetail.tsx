@@ -22,7 +22,8 @@ import { useState } from "react";
 
 import type { FindingDetail, FindingRow } from "../../api/inspection";
 import { capacityText, degradationLabel, evidenceText, judgementState,
-  staleEvidenceText, verdictLabel } from "./format";
+  staleEvidenceText } from "./format";
+import { nowState } from "./highLoadDays";
 import { breachText, highSummaryLine, metricName, monthDay } from "./highLoadUtil";
 import { Fold } from "./IdleDetail";
 import { parseJudgment, shortDate } from "./idleDetailUtil";
@@ -38,8 +39,15 @@ const pill: React.CSSProperties = {
   borderRadius: 6, fontSize: 12, fontWeight: 500, whiteSpace: "nowrap", flexShrink: 0,
 };
 
-/** 顶部：实测值 vs 阈值 · 已持续多久。 */
-function Hero({ row, zh, t }: { row: FindingRow; zh: boolean; t: (k: string) => string }) {
+/**
+ * 顶部：实测值 vs 阈值 · 首次发现 · 现在怎么样。
+ *
+ * 🔴 2026-11：右边原来是「已持续 18 天」。它从首次发现算到最后一次评估，期间没越线的
+ *    日子也算 —— 与左边「数据截至 10/29」并排读起来互相矛盾。改成两个日期事实。
+ */
+function Hero({ row, zh }: { row: FindingRow; zh: boolean }) {
+  const today = new Date().toISOString().slice(0, 10);
+  const now = nowState(row, { today, gone: row.resource_missing_on || null, zh });
   const ev = evidenceText(row, zh);
   const breach = breachText(row, zh);
   const stale = staleEvidenceText(row, zh);
@@ -67,16 +75,13 @@ function Hero({ row, zh, t }: { row: FindingRow; zh: boolean; t: (k: string) => 
         )}
       </div>
       <div style={{ paddingBottom: stale ? 22 : 2 }}>
-        <div style={label}>{zh ? "已持续" : "Age"}</div>
+        <div style={label}>{zh ? "首次发现" : "First found"}</div>
         <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.25, marginTop: 4,
           color: C.text, fontVariantNumeric: "tabular-nums" }}>
-          {row.days_active !== null ? `${row.days_active} ${zh ? "天" : "d"}` : "—"}
+          {row.first_seen_date ? monthDay(row.first_seen_date) : "—"}
         </div>
         <div style={{ ...label, marginTop: 4 }}>
-          {row.first_seen_date
-            ? (zh ? `${shortDate(row.first_seen_date, zh)}首次发现`
-              : `first seen ${shortDate(row.first_seen_date, zh)}`)
-            : (row.state ? t(`insp.state.${row.state}`) : "")}
+          {[now.label, now.sub].filter(Boolean).join(" · ")}
         </div>
       </div>
     </div>
@@ -111,13 +116,12 @@ function AiCard({ row, detail, zh, t, rawBody }: {
       background: "color-mix(in srgb, var(--blue) 6%, var(--card))",
     }}>
       <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        {/* 🔴 2026-11：不再在这里写「确有劣化 / 预期行为」—— 分类词是替客户下定义。
+            下面是 AI 的原话（原因 + 建议），客户自己判断。 */}
         <span style={{ ...pill, color: C.blue,
           background: "color-mix(in srgb, var(--blue) 13%, transparent)" }}>
-          {zh ? "AI 判读" : "AI analysis"}
+          {zh ? "AI 分析" : "AI analysis"}
         </span>
-        <b style={{ fontSize: 15, color: C.text }} title={row.da_verdict || p.verdict}>
-          {verdictLabel(row.da_verdict || p.verdict, t)}
-        </b>
         {when && <span style={{ marginLeft: "auto", ...label }}>{when}</span>}
       </div>
       {p.summary && (
@@ -226,7 +230,7 @@ export default function HighLoadDetail({
 
   return (
     <>
-      <Hero row={row} zh={zh} t={t} />
+      <Hero row={row} zh={zh} />
       <p style={{ margin: "20px 0 0", fontSize: 14, lineHeight: 1.75, color: C.text }}>
         {highSummaryLine(row, zh)}
       </p>

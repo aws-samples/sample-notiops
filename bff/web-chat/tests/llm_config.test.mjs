@@ -772,6 +772,39 @@ await t("connectivity test maps errors to enums without leaking upstream text", 
   assert.ok(!JSON.stringify(r).includes("leaks-secret"), "upstream detail must not leak");
 });
 
+// 假的「未保存的 Bedrock API Key」（ABSK 前缀只为过格式校验）。gitleaks 只认同一行的 allow 标注，
+// 所以集中在这一行定义，下面几处都引用它（与 llm_gateway.test.mjs 的 KEY 同一做法）。
+const UNSAVED_KEY = "ABSKunsaved-key-0001"; // gitleaks:allow (fake test value)
+
+await t("★★★ test-before-save: an unsaved Bedrock API key in the form is what gets probed", async () => {
+  // 2026-11：Key 抽屉的「测试」原来只读已保存的 Key，要先保存才能点 —— 而保存立即生效。
+  const before = state.secret;
+  state.runtimeBuilds = [];
+  const r = await mod.apiTestLlmModel({ model_id: "global.anthropic.claude-sonnet-5",
+                                        source: "api_key", api_key: "  " + UNSAVED_KEY + "  " });
+  assert.equal(r.credential, "api_key");
+  assert.notEqual(r.result, "not_configured", "an unsaved key must not read as 'not configured'");
+  const used = state.runtimeBuilds.at(-1)?.cred;
+  assert.deepEqual(used, { mode: "api_key", key: UNSAVED_KEY }, "the form key must sign the probe");
+  assert.equal(state.secret, before, "testing must not write the secret");
+});
+
+await t("test-before-save: a malformed unsaved key is rejected before any call", async () => {
+  state.runtimeBuilds = [];
+  const r = await mod.apiTestLlmModel({ model_id: "global.anthropic.claude-sonnet-5",
+                                        source: "api_key", api_key: "has space\ninside" });
+  assert.equal(r.status, 400);
+  assert.equal(state.runtimeBuilds.length, 0);
+  assert.ok(!JSON.stringify(r).includes("has space"), "the key must not be echoed back");
+});
+
+await t("test-before-save: api_key in the body is ignored for other sources", async () => {
+  state.runtimeBuilds = [];
+  await mod.apiTestLlmModel({ model_id: "global.anthropic.claude-sonnet-5",
+                              source: "iam", api_key: UNSAVED_KEY });
+  assert.notEqual(state.runtimeBuilds.at(-1)?.cred?.key, UNSAVED_KEY);
+});
+
 await t("probe parameter rejections are not blamed on the model", async () => {
   // 实测事故：探测传了 `temperature`，而新一代 Claude（Sonnet 5 / Opus 5，adaptive
   // thinking 常驻）已弃用它 → ValidationException → 旧代码一律映射成 invalid_model，
@@ -1784,7 +1817,7 @@ await t("GET backend-tasks reports the binding, the model id and the sync state"
   assert.equal(phd.model_id, "global.anthropic.claude-sonnet-5");
   assert.equal(phd.projected_model_id, "global.anthropic.claude-sonnet-5");
   assert.equal(phd.in_sync, true);
-  assert.equal(r.tasks.length, 2);
+  assert.equal(r.tasks.length, 3);   // phd_translate · devops_report_summarize · security_digest_summarize
 });
 
 await t("GET backend-tasks distinguishes 'never configured' from 'in sync'", async () => {

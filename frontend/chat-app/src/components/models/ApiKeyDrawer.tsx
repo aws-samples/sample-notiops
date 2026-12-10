@@ -10,17 +10,21 @@ import { resultTip, resultTone, testLabel } from "./logic";
 
 export default function ApiKeyDrawer({
   cfg, keyVal, setKey, saving, locked, msg, inUse, models, defaultAlias, onDefault, onSave, testResult, testing, onTest, onClose,
-  returnFocus,
+  returnFocus, testedUnsaved = false,
 }: {
   /** `locked` = 草稿保存在路上：默认模型下拉（改草稿）禁用。 */
   cfg: LlmConfig | null; keyVal: string; setKey: (v: string) => void; saving: boolean; locked: boolean;
   msg: { ok: boolean; text: string } | null; inUse: boolean; models: LlmModelEntry[]; defaultAlias?: string;
   onDefault: (alias: string) => void; onSave: (clear: boolean) => void;
   testResult?: string; testing: boolean; onTest: () => void; onClose: () => void; returnFocus?: FocusTarget;
+  /** 这条测试结果测的是框里**还没保存**的 Key。 */
+  testedUnsaved?: boolean;
 }) {
   const t = useT();
   const k = cfg?.bedrock_api_key;
   const configured = Boolean(k?.configured);
+  /** 框里有没保存的 Key → 测它（「先测再存」，2026-11）；没有 → 测已保存的。 */
+  const hasDraft = Boolean(keyVal.trim());
   const fam = models.filter((m) => m.enabled && inFamily(m, "api_key"));
   const setBy = configured && (k?.set_at || k?.set_by)
     ? t("admin.models.keySetBy").replace("{who}", k?.set_by || t("admin.models.keySetByUnknown"))
@@ -78,11 +82,13 @@ export default function ApiKeyDrawer({
         <div className="mdl-kv">
           <span className="k">{t("admin.models.testBtn")}</span>
           <div className="v">
-            <Btn className="sm" disabled={!configured || !defaultAlias || testing} onClick={onTest} title={t("admin.models.src.testTip")}>
+            <Btn className="sm" disabled={!(configured || hasDraft) || !defaultAlias || testing} onClick={onTest}
+              title={hasDraft ? t("admin.models.key.testDraftTip") : t("admin.models.src.testTip")}>
               {testing ? t("admin.models.testing") : t("admin.models.gw.testDefault")}
             </Btn>
-            {!configured ? <span className="note">{t("admin.models.key.testNeedKey")}</span>
+            {!configured && !hasDraft ? <span className="note">{t("admin.models.key.testNeedKey")}</span>
               : testResult ? <Tag kind={resultTone(testResult)} title={resultTip(testResult, t)}>{testLabel(testResult, t)}</Tag> : null}
+            {testResult && testedUnsaved && <span className="note">{t("admin.models.key.testedUnsaved")}</span>}
           </div>
         </div>
       </div>

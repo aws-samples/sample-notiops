@@ -118,14 +118,21 @@ export default function SecurityDashboard({ dashboardId, data: dataProp, can = (
     </span>
   );
 
+  // 🔴 下钻缓存与展开状态都按「账号 + checkId」记（2026-11-05 多账号审查 A-7）。TA 的 checkId 全局
+  //    相同，原来只按 checkId 记：切账号后同一条检查照样显示上一个账号的被标记资源，点「调查」
+  //    生成「flagged resource [<部署账号的桶>] in account <成员>」—— 派给成员账号去查别人的资源。
+  const taKey = (checkId: string) => `${accountId}#${checkId}`;
+  const taFor = (checkId?: string) => (checkId ? taRes[taKey(checkId)] : undefined);
+  const isExpanded = (checkId?: string) => !!checkId && expanded === taKey(checkId);
   const toggleExpand = (checkId?: string) => {
     if (!checkId) return;
-    if (expanded === checkId) { setExpanded(null); return; }
-    setExpanded(checkId);
-    if (!taRes[checkId]) {
-      setTaRes((prev) => ({ ...prev, [checkId]: "loading" }));
+    const key = taKey(checkId);
+    if (expanded === key) { setExpanded(null); return; }
+    setExpanded(key);
+    if (!taRes[key]) {
+      setTaRes((prev) => ({ ...prev, [key]: "loading" }));
       getTaCheckResources(checkId, accountId).then((r) =>
-        setTaRes((prev) => ({ ...prev, [checkId]: r || "error" })));
+        setTaRes((prev) => ({ ...prev, [key]: r || "error" })));
     }
   };
   const acctPhrase = accountId ? `account ${accountId}` : "the deployment account";
@@ -164,7 +171,7 @@ export default function SecurityDashboard({ dashboardId, data: dataProp, can = (
               <div onClick={() => c.flaggedCount > 0 && toggleExpand(c.id)} role={c.flaggedCount > 0 ? "button" : undefined}
                 style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", cursor: c.flaggedCount > 0 ? "pointer" : undefined }}>
                 <span style={{ fontSize: 12.5, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", marginRight: 8 }}>
-                  {c.flaggedCount > 0 && <span style={{ color: "var(--muted)", marginRight: 5 }}>{expanded === c.id ? "▾" : "▸"}</span>}{c.name}
+                  {c.flaggedCount > 0 && <span style={{ color: "var(--muted)", marginRight: 5 }}>{isExpanded(c.id) ? "▾" : "▸"}</span>}{c.name}
                 </span>
                 <span style={{ flexShrink: 0, display: "inline-flex", gap: 8, alignItems: "center" }}>
                   {c.flaggedCount > 0 && <span style={{ fontSize: 11, color: "var(--muted)" }}>{c.flaggedCount} {zh ? "项" : "flagged"}</span>}
@@ -177,11 +184,11 @@ export default function SecurityDashboard({ dashboardId, data: dataProp, can = (
                   )}
                 </span>
               </div>
-              {expanded === c.id && (
+              {isExpanded(c.id) && (
                 <div style={{ padding: "2px 0 8px 16px" }}>
-                  {taRes[c.id!] === "loading" && <div style={{ color: "var(--muted)", fontSize: 12 }}>{zh ? "加载被标记资源…" : "Loading flagged resources…"}</div>}
-                  {taRes[c.id!] === "error" && <div style={{ color: "#d13212", fontSize: 12 }}>{zh ? "加载失败" : "Failed to load"}</div>}
-                  {typeof taRes[c.id!] === "object" && (taRes[c.id!] as TaCheckResources).resources.map((r, ri) => (
+                  {taFor(c.id) === "loading" && <div style={{ color: "var(--muted)", fontSize: 12 }}>{zh ? "加载被标记资源…" : "Loading flagged resources…"}</div>}
+                  {taFor(c.id) === "error" && <div style={{ color: "#d13212", fontSize: 12 }}>{zh ? "加载失败" : "Failed to load"}</div>}
+                  {typeof taFor(c.id) === "object" && (taFor(c.id) as TaCheckResources).resources.map((r, ri) => (
                     <div key={ri} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "4px 0" }}>
                       <span style={{ fontSize: 11.5, color: "var(--muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {r.region && <span style={{ marginRight: 6, color: "var(--text)", fontWeight: 600 }}>{r.region}</span>}
@@ -194,8 +201,8 @@ export default function SecurityDashboard({ dashboardId, data: dataProp, can = (
                       )}
                     </div>
                   ))}
-                  {typeof taRes[c.id!] === "object" && (taRes[c.id!] as TaCheckResources).total > (taRes[c.id!] as TaCheckResources).resources.length && (
-                    <div style={{ color: "var(--muted)", fontSize: 11 }}>{zh ? `仅显示前 ${(taRes[c.id!] as TaCheckResources).resources.length} / 共 ${(taRes[c.id!] as TaCheckResources).total} 项` : `Showing ${(taRes[c.id!] as TaCheckResources).resources.length} of ${(taRes[c.id!] as TaCheckResources).total}`}</div>
+                  {typeof taFor(c.id) === "object" && (taFor(c.id) as TaCheckResources).total > (taFor(c.id) as TaCheckResources).resources.length && (
+                    <div style={{ color: "var(--muted)", fontSize: 11 }}>{zh ? `仅显示前 ${(taFor(c.id) as TaCheckResources).resources.length} / 共 ${(taFor(c.id) as TaCheckResources).total} 项` : `Showing ${(taFor(c.id) as TaCheckResources).resources.length} of ${(taFor(c.id) as TaCheckResources).total}`}</div>
                   )}
                 </div>
               )}

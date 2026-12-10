@@ -562,6 +562,16 @@ def describe_investigation(ref_id: str, account_id: str | None = None,
     except Exception as e:  # noqa: BLE001
         records = []
         logger.warning("describe_investigation list records failed: %s", _safe_err(e))
+        if not task_id:
+            # 只给了 `exe-…`、这个账号的 Space 里又读不到它的 journal —— 没有任何证据说明
+            # 这次执行在这里（2026-11-05 审查 B-3：原来照样回 `IN_PROGRESS`，用户看到一张
+            # 写着「进行中」、没有过程行、落款是错账号的卡）。照实说找不到。
+            return {"error": "not_found",
+                    "message": f"在账号 {acct} 里没有找到执行 {ref}（可能属于另一个账号）。"}
+    if not task_id and not records:
+        # 读得到但一条记录都没有：同上，不能凭空判成「进行中」。
+        return {"error": "not_found",
+                "message": f"在账号 {acct} 里没有找到执行 {ref}（可能属于另一个账号）。"}
     for rec in records:
         line = _record_progress_line(rec, locale)
         if not line:

@@ -807,6 +807,10 @@ export function createWebChatCore(scope: Construct, props: WebChatCoreProps): We
       // notiops-cross-account-role-<系统账号>（与 member-account-onboarding.yaml 同步）。
       NOTIOPS_MEMBER_ROLE_NAME: orgSwitch(`notiops-cross-account-role-${stack.account}`, ""),
       MEMBER_DA_STACKSET_NAME: orgSwitch("notiops-member-devops-agent", ""),
+      // 这个部署有没有 `notiops-devops-events` custom bus（2026-11-05 多账号审查 C-14）。
+      // 一键部署（staticTemplate）不建 NotiOpsBackendStack，没有这条总线；BFF 据此不给成员栈
+      // 预填一个不存在的总线 ARN（否则成员调查的报告卡静默发不到 IM）。
+      DEVOPS_EVENT_BUS_PRESENT: props.staticTemplate ? "false" : "true",
       // 一键接入要带的 `CallAs`（SELF / DELEGATED_ADMIN）。**每一个** StackSet 调用都得带，
       // 漏一处就在那一处 AccessDenied 或「StackSet 不存在」（委派管理员看不见不带 CallAs
       // 的那个命名空间）。单账号留空 —— 那条路径根本不调 StackSet。
@@ -955,6 +959,14 @@ export function createWebChatCore(scope: Construct, props: WebChatCoreProps): We
             `cd infra && UPDATE_GOLDEN=1 npx jest test/web-chat-golden.test.ts` 重生成
             infra/test/fixtures/web-chat-stack.golden.json。 */
       COST_ANALYZER_FUNCTION: props.staticTemplate ? "" : "notiops-cost-analyzer",
+      /* 安全日报（GuardDuty + Inspector 高危 findings）的表和函数，**同 INSPECTION_TABLE 的口径**：
+         两样都只在 notiops-backend-stack.ts 里，一键部署（方式 A）上不存在 → 空串。
+         `nav:security:findings` 带 `requiresEnv: "SECURITY_TABLE"`（两份 capabilities.json），
+         于是方式 A 上那一页和「安全服务」设置页的接口一起不出现，而不是点进去 ddb_error。
+         ⚠️ 名字与 notiops-backend-stack.ts 的 tableName / functionName 以及下面
+            `SecurityDigestTableReadWrite` / `SecurityDigestInvoke` 两条 IAM 资源一致。 */
+      SECURITY_TABLE: props.staticTemplate ? "" : "notiops-security",
+      SECURITY_DIGEST_FUNCTION: props.staticTemplate ? "" : "notiops-security-digest",
     },
     // 两种模式给的是**同一个保留期**，区别只在谁来设：CDK 路径用 logRetention（会带出一个
     // Custom::LogRetention Lambda），静态模板路径用显式 LogGroup 资源。名字交给 CFN 生成 ——
@@ -1767,6 +1779,29 @@ export function createWebChatCore(scope: Construct, props: WebChatCoreProps): We
       ],
     }),
   );
+
+  // 安全日报：读快照 / 识别结果 / 采集状态，写「安全服务」设置（PK=secset）、忽略清单和审计。
+  // 写的真正边界在 BFF 的路由：设置只有 /admin/security-services（nav:admin），忽略清单按可见性过滤。
+  // 方式 A（一键部署，staticTemplate）没有这张表和这个函数（SECURITY_TABLE 置空），两条授权都不加：
+  // 不留休眠的权限，账号里以后出现同名资源也不会因此生效。
+  if (!props.staticTemplate) {
+    bff.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "SecurityDigestTableReadWrite",
+        actions: ["dynamodb:Query", "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+        resources: [`arn:aws:dynamodb:${stack.region}:${stack.account}:table/notiops-security`],
+      }),
+    );
+    // 「立即刷新」「自动识别」= 异步 invoke 安全日报函数（采集要 20 秒到几分钟，超过 Function URL 的 30 秒）。
+    // 只到这一个函数；硬编码函数名，与巡检同一惯例（跨栈 Ref 会建立部署顺序依赖）。
+    bff.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: "SecurityDigestInvoke",
+        actions: ["lambda:InvokeFunction"],
+        resources: [`arn:aws:lambda:${stack.region}:${stack.account}:function:notiops-security-digest`],
+      }),
+    );
+  }
 
   // 资源清单（`nav:inspection:resources`）：列举账号下的 RDS / ElastiCache /
   // EC2，供排除清单**勾选**而不是手填 resource_id。

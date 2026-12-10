@@ -175,7 +175,9 @@ describe("页面：kill switch / 已不存在 / 5xx / 英文", () => {
       .map((id) => id.split("#")[3]);
     expect(order.indexOf("db-live")).toBeLessThan(order.indexOf("db-gone"));
     expect(order.indexOf("db-live")).toBeLessThan(order.indexOf("db-excl"));
-    expect(screen.queryByText("已移出范围")).not.toBeNull();
+    // 2026-11：「现在」一列写事实。
+    expect(screen.queryByText("已移出巡检范围")).not.toBeNull();
+    expect(screen.queryByText("资源已不存在")).not.toBeNull();
   });
 
   it("★★★ 派发返回 5xx → 琥珀「结果未知」并刷新，不说失败（B15）", async () => {

@@ -24,8 +24,12 @@ import { useLocale, useT } from "../i18n";
 import ExclusionModal, { type BatchResult } from "./inspection/ExclusionModal";
 import ConfigPage from "./inspection/ConfigPage";
 import FindingCard from "./inspection/FindingCard";
+import HighLoadCalendar from "./inspection/HighLoadCalendar";
 import HighLoadTable from "./inspection/HighLoadTable";
-import { tallyAi } from "./inspection/highLoadUtil";
+import {
+  dayStats, dayTitle, defaultDay, newInLastDays, nowState, previousDayWithNew, runMark,
+  sortByNow,
+} from "./inspection/highLoadDays";
 import IdleTable from "./inspection/IdleTable";
 import {
   CAPACITY_RULE_LABEL, commonConclusion, groupByResource, resourceKey, savingsByService,
@@ -1261,12 +1265,13 @@ const KIND_PAGE: Record<FindingKind, {
   high_load: {
     title: "insp.tab.highLoad",
     sub: {
-      // 2026-10 与闲置页副标题同一写法：一句说这一页是什么、AI 判读从哪来。
-      // ⚠️ 「按紧急度排」不再写：后面紧跟着「（按严重度 → 已持续天数）」，两句说同一件事。
-      zh: "指标越过阈值的资源。巡检时自动派 AI 判读，结论在「AI 判读」一列。",
-      en: "Resources past their thresholds. AI analysis is requested automatically on each run.",
+      // 🔴 2026-11 改版：这一页按**发现日期**组织（客户原话：「客户根本无法从这四五十条
+      //    里面找到昨天出现的问题」）。副标题说清日历上的数字是什么、点了会怎样。
+      zh: "指标越过阈值的资源。日历上每天的数字是那天第一次发现的台数，点一天，下面只列那天的。",
+      en: "Resources past their thresholds. Each day shows how many were first found; "
+        + "click a day to list them.",
     },
-    order: { zh: "按严重度 → 已持续天数", en: "By severity → days active" },
+    order: { zh: "按现在的状态 → 严重度", en: "By current state → severity" },
   },
   idle: {
     title: "insp.tab.idle",
@@ -1375,6 +1380,14 @@ function TriagePage({
   const [q, setQ] = useState("");
   /** 闲置页的服务筛选（RDS / ElastiCache …）。空 = 全部。 */
   const [svc, setSvc] = useState("");
+  /**
+   * 高负载页（2026-11）：日历上选中的那天（空 = 默认）、列表看「这一天」还是「全部未解决」、
+   * 日历翻到第几页（0 = 含今天）。
+   */
+  const [day, setDay] = useState("");
+  /** 空 = 没选过，按下面 `dayScope` 的默认规则走。 */
+  const [scopePick, setDayScope] = useState<"day" | "all" | "">("");
+  const [calPage, setCalPage] = useState(0);
   /**
    * 抽屉里显示哪一条。
    *
@@ -1516,10 +1529,46 @@ function TriagePage({
     return "";
   };
 
+  /** 高负载页（2026-11）。其余页这几项都不参与。 */
+  const isHigh = single === "high_load";
+  const highData = byKind.high_load;
+  /** 读侧的今天（UTC）。老 BFF 不给时退回浏览器的 UTC 日期。 */
+  const today = highData?.today || new Date().toISOString().slice(0, 10);
+  /** 每天第一次发现的台数（日历格子）。含已解决的 —— 发现过就是发现过。 */
+  const stats = useMemo(
+    () => (isHigh ? dayStats(all, (f) => inactiveKey(resourceKey(f))) : new Map()),
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [isHigh, all, goneOn, excludedOn]);
+  /**
+   * 选中的那天。没点过 → 深链那条的首次发现日 → 最近一次正式巡检那天。
+   * ⚠️ 深链优先：IM 里点「详情」进来，那一行要在列表里（高亮、能看到上下文），
+   *    而它不一定是今天发现的。
+   */
+  const linkedDay = highlight
+    ? String(all.find((f) => f.finding_id === highlight)?.first_seen_date ?? "").slice(0, 10)
+    : "";
+  const selDay = day || linkedDay || defaultDay(today, highData?.run_days);
+  /**
+   * 列表看「这一天」还是「全部未解决」。点过日历 / 切过分段 → 听客户的；
+   * 否则：默认那天有新发现 → 这一天；**没有** → 全部未解决。
+   * ⚠️ 不默认给一个空列表：今天跑完了、没有新问题时，日历格子上的「0」与页头「0 台今天
+   *    新发现」已经说了这件事，下面该给的是还没解决的那些。
+   */
+  const dayScope: "day" | "all" = scopePick
+    || (day || linkedDay || (stats.get(selDay)?.n ?? 0) > 0 ? "day" : "all");
+  /** 高负载页筛选之前的那一份：这一天第一次发现的（含已解决）/ 全部未解决。 */
+  const highBase = useMemo(() => (!isHigh ? [] : dayScope === "day"
+    ? all.filter((f) => String(f.first_seen_date || "").slice(0, 10) === selDay)
+    : openRows),
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [isHigh, dayScope, selDay, all]);
+  /** 「现在」一列的状态（排序用；与表格里那一格同一个函数）。 */
+  const toneOf = (f: FindingRow) => nowState(f, { today, gone: goneDate(f), zh }).tone;
+
   const shown = useMemo(() => {
-    let rows = chip === "resolved" ? doneRows : openRows;
+    let rows = isHigh ? highBase : chip === "resolved" ? doneRows : openRows;
     if (chip && chip !== "resolved") rows = rows.filter((f) => f.kind === chip);
-    if (sev && single === "high_load") {
+    if (sev && single === "high_load" && !isHigh) {
       /* 🔴 高负载页一行 = 一台资源，严重度筛的是**那一行的**严重度（它最严重的
          那条），不是逐条 finding。逐条筛的话一台「紧急 CPU + 高 连接数」会在
          「高」里也冒出来（以连接数那条当主行），分段控件上的数与表格行数对不上。
@@ -1540,6 +1589,14 @@ function TriagePage({
         || f.metric.toLowerCase().includes(needle)
         || (f.rule || "").toLowerCase().includes(needle));
     }
+    // 🔴 高负载页（2026-11）：按「现在」排 —— 仍越线的在前，已解决的沉底。
+    //    「全部未解决」视图先按首次发现日从新到旧（客户要先看到最近冒出来的）。
+    if (isHigh) {
+      const byNow = sortByNow(rows, toneOf);
+      if (dayScope === "day") return byNow;
+      return [...byNow].sort((a, b) =>
+        String(b.first_seen_date || "").localeCompare(String(a.first_seen_date || "")));
+    }
     // 🔴 已不存在 / 已移出范围的沉底（review F-12）。这一页的排序就是「先动哪台」，
     //    改前一台 9/14 删掉的库按 $387 排在最上面。
     if (chip !== "resolved") {
@@ -1550,7 +1607,8 @@ function TriagePage({
     }
     return rows;
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chip, sev, svc, q, openRows, doneRows, single, goneOn, excludedOn]);
+  }, [chip, sev, svc, q, openRows, doneRows, single, goneOn, excludedOn, highBase, dayScope,
+    today]);
 
   /** 当前结果里出现过的账号（给 filter 框做提示，也用来判断要不要显示账号列）。 */
   const acctsInView = useMemo(
@@ -1754,40 +1812,20 @@ function TriagePage({
   }, [liveGroups]);
   /** 表格页（一行一台资源）：闲置与高负载。配置检查页仍是卡片。 */
   const tablePage = single === "idle" || single === "high_load";
-  /**
-   * 高负载页按**台**算的严重度分布 —— 每台取它最严重的那条（`groups` 的 primary，
-   * `openRows` 已按严重度排好）。KPI 分段条与严重度筛选用同一份数，与表格行数一致。
-   */
-  const sevByResource = useMemo(() => {
-    const out: Record<string, number> = {};
-    for (const s of SEVERITIES) out[s] = 0;
-    for (const g of liveGroups) if (g.primary.severity in out) out[g.primary.severity] += 1;
-    return out;
-  }, [liveGroups]);
-  /** 严重度**筛选控件**上的数：与筛出来的表格行数一致（沉底的那些也在表里）。 */
-  const sevFilterCount = useMemo(() => {
-    const out: Record<string, number> = {};
-    for (const s of SEVERITIES) out[s] = 0;
-    for (const g of groups) if (g.primary.severity in out) out[g.primary.severity] += 1;
-    return out;
-  }, [groups]);
-  /** 高负载页 KPI「AI 判读」那张卡（按行，即每台最严重的那条）。 */
-  const aiTally = useMemo(() => tallyAi(liveGroups.map((g) => g.primary), isJudged),
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  [liveGroups, justJudged]);
-  /** 新增的台数（任一条是 new 就算）。 */
-  const newResources = useMemo(() => liveGroups.filter((g) =>
-    [g.primary, ...g.others].some((f) => f.state === "new")).length, [liveGroups]);
+  /* 🔴 2026-11：高负载页的「按严重度」「AI 判读：N 台确有劣化」「N 台新增」三张卡与
+     严重度筛选控件去掉了（换成数字 + 发现日历），它们各自的计数一起删 —— 留着就是
+     「算好了没人取」。 */
   /** 闲置页的服务 chip（只在页面上真有多个服务时才有意义）。计数按**台**，与表格行一致。 */
   // ⚠️ 用 `groups`（含沉底的那些）：这是**筛选控件**上的数，要与筛出来的表格行数一致。
   const services = useMemo(() => {
     const m = new Map<string, number>();
-    for (const g of groups) {
+    // 高负载页：数的是当前这一天 / 全部未解决里的台数，与筛出来的行数一致。
+    for (const g of isHigh ? groupByResource(highBase) : groups) {
       const k = g.primary.service || "";
       m.set(k, (m.get(k) ?? 0) + 1);
     }
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
-  }, [groups]);
+  }, [groups, isHigh, highBase]);
   /**
    * 抽屉里「同一台资源还有」那几条。只在表格页有意义（闲置 / 高负载，一行 = 一台资源）。
    * ⚠️ 从 `all` 取而不是 `shown`：服务 chip / 搜索筛掉的那条也属于这台资源。
@@ -2080,95 +2118,39 @@ function TriagePage({
             </div>
           </div>
         ) : single === "high_load" ? (
-          /* 🔴 高负载页 KPI（2026-10，与闲置页对齐）：四个可点的严重度大按钮换成三张卡。
-             严重度筛选挪进下面的分段控件 —— 与服务筛选同一排、同一种控件。
-             口径一律按**台**（与表格行一致）。 */
-          <div style={{
-            display: "grid", gridTemplateColumns: "1fr 1.3fr 1.3fr", gap: 12,
-            marginBottom: 16,
-          }}>
-            <div style={kpiCard}>
-              <div style={kpiLabel}>{zh ? "待处置资源" : "Open resources"}</div>
-              <div style={kpiValue}>
-                {liveGroups.length}<span style={kpiUnit}>{zh ? "台" : ""}</span>
-              </div>
-              <div style={kpiNote}>
-                {zh ? `${openRows.length} 条发现` : `${openRows.length} findings`}
-                {newResources > 0 && (zh ? ` · ${newResources} 台新增` : ` · ${newResources} new`)}
-                {goneCount > 0 && (
-                  <span style={{ color: C.amber }}>
-                    {zh ? ` · 另有 ${goneCount} 台已不存在` : ` · ${goneCount} more no longer exist`}
-                  </span>
-                )}
-                {excludedCount > 0 && (
-                  <span style={{ color: C.muted }}>
-                    {zh ? ` · ${excludedCount} 台已移出巡检范围`
-                      : ` · ${excludedCount} removed from scope`}
-                  </span>
-                )}
-              </div>
-            </div>
-            <div style={kpiCard}>
-              <div style={kpiLabel}>{zh ? "按严重度" : "By severity"}</div>
-              {liveGroups.length > 0 ? (
-                <>
-                  <div aria-hidden="true" style={{
-                    display: "flex", gap: 2, height: 8, borderRadius: 4, overflow: "hidden",
-                    margin: "14px 0 9px",
-                    background: "color-mix(in srgb, var(--text) 7%, transparent)",
-                  }}>
-                    {SEVERITIES.filter((s) => sevByResource[s] > 0).map((s) => (
-                      <span key={s} style={{
-                        width: `${(sevByResource[s] / liveGroups.length) * 100}%`,
-                        background: SEV_COLOR[s],
-                      }} />
-                    ))}
-                  </div>
-                  <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12,
-                    color: C.muted }}>
-                    {SEVERITIES.filter((s) => sevByResource[s] > 0).map((s) => (
-                      <span key={s} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                        <span aria-hidden="true" style={{
-                          width: 8, height: 8, borderRadius: 2, background: SEV_COLOR[s],
-                        }} />
-                        {t(`insp.sev.${s}`)}
-                        <b style={{ color: C.text, fontWeight: 600 }}>{sevByResource[s]}</b>
-                      </span>
-                    ))}
-                  </div>
-                </>
-              ) : (
-                <div style={{ fontSize: 12, color: C.muted, marginTop: 8 }}>—</div>
+          /* 🔴 高负载页（2026-11 改版）：三张 KPI 卡（待处置 / 按严重度 / AI 判读）换成
+             一排数字 + 发现日历。客户原话：「客户根本分不清楚哪个是今天新出现的，哪个是
+             昨天的」「根本无法从这四五十条里面找到昨天出现的问题」。
+             ⚠️ 「AI 判读：7 台确有劣化」那张卡去掉了 —— 分类词是替客户下定义，
+                而 7 + 15 + 15 也对不上 43。AI 的原话在表格「AI 建议」一列。 */
+          <div style={{ marginBottom: 6 }}>
+            <div style={{ display: "flex", gap: 24, flexWrap: "wrap", alignItems: "baseline",
+              margin: "-4px 0 12px", fontSize: 12.5, color: C.muted }}>
+              {[
+                { n: liveGroups.length, zh: "台仍未解决", en: "still open", k: "open" },
+                { n: stats.get(today)?.n ?? 0, zh: "台今天新发现", en: "first found today", k: "today" },
+                { n: newInLastDays(all, today, 7), zh: "台过去 7 天新发现",
+                  en: "first found in the last 7 days", k: "week" },
+              ].map((x) => (
+                <span key={x.k} data-stat={x.k}>
+                  <b style={{ fontSize: 18, fontWeight: 700, color: C.text, marginRight: 4,
+                    fontVariantNumeric: "tabular-nums" }}>{x.n}</b>
+                  {zh ? x.zh : x.en}
+                </span>
+              ))}
+              {goneCount > 0 && (
+                <span style={{ color: C.amber }}>
+                  {zh ? `另有 ${goneCount} 台已不存在` : `${goneCount} more no longer exist`}
+                </span>
+              )}
+              {excludedCount > 0 && (
+                <span>{zh ? `${excludedCount} 台已移出巡检范围` : `${excludedCount} removed from scope`}</span>
               )}
             </div>
-            <div style={kpiCard}>
-              {/* 头图是「AI 确认确有劣化」的台数 —— 那是今天真要动手的；其余几档一行小字。
-                  ⚠️ 各档措辞刻意**不复用**表格里的原句（「判读缺失」「判读已返回但没有
-                     内容」）：同一屏上同一句话出现两次，读屏会念两遍，按文字找那一行的
-                     人（和测试）也会先撞上这里。 */}
-              <div style={kpiLabel}>{zh ? "AI 判读" : "AI analysis"}</div>
-              <div style={{ ...kpiValue, color: aiTally.real > 0 ? C.red : C.text }}>
-                {aiTally.real}
-                <span style={kpiUnit}>{zh ? "台确有劣化" : " confirmed"}</span>
-              </div>
-              <div style={kpiNote}>
-                {[
-                  aiTally.expected && (zh ? `预期行为 ${aiTally.expected}` : `expected ${aiTally.expected}`),
-                  aiTally.insufficient && (zh ? `证据不足 ${aiTally.insufficient}` : `inconclusive ${aiTally.insufficient}`),
-                  aiTally.warmup && (zh ? `预热期 ${aiTally.warmup}` : `warm-up ${aiTally.warmup}`),
-                ].filter(Boolean).join(" · ") || (zh ? "其余暂无 AI 结论" : "no other verdicts")}
-                {(aiTally.pending + aiTally.missing + aiTally.failed) > 0 && (
-                  <span style={{ color: C.amber }}>
-                    {" · "}
-                    {[
-                      aiTally.pending && (zh ? `判读中 ${aiTally.pending}` : `${aiTally.pending} pending`),
-                      aiTally.missing && (zh ? `缺判读 ${aiTally.missing}` : `${aiTally.missing} missing`),
-                      aiTally.failed && (zh ? `判读为空 ${aiTally.failed}` : `${aiTally.failed} empty`),
-                    ].filter(Boolean).join(" · ")}
-                  </span>
-                )}
-              </div>
-            </div>
+            <HighLoadCalendar today={today} stats={stats} runDays={highData?.run_days}
+              selected={dayScope === "day" ? selDay : ""}
+              onSelect={(d) => { setDay(d); setDayScope("day"); }}
+              page={calPage} onPage={setCalPage} zh={zh} />
           </div>
         ) : (
         /* 严重度分档。**可点** —— 客户的第一维度就是严重度。 */
@@ -2206,10 +2188,40 @@ function TriagePage({
           两个 chip 点哪个都是同一份列表，纯噪音。但 `resolved` 要留：
           「昨天那条去哪了」在单类页上同样会被问，而它是唯一的入口。
         */}
+        {isHigh && (() => {
+          const st = stats.get(selDay);
+          const n = st?.n ?? 0;
+          const fixed = n - (st?.open ?? 0);
+          return (
+            <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap",
+              margin: "18px 0 10px" }}>
+              <b style={{ fontSize: 15, color: C.text }} data-list-title="1">
+                {dayScope === "day" ? dayTitle(selDay, today, zh) : (zh ? "全部未解决" : "All open")}
+              </b>
+              <span style={{ fontSize: 13, color: C.muted }}>
+                {dayScope === "day"
+                  ? (zh ? `新发现 ${n} 台${fixed > 0 ? `，${fixed} 台已解决` : ""}`
+                    : `${n} first found${fixed > 0 ? `, ${fixed} resolved` : ""}`)
+                  : (zh ? `${liveGroups.length} 台 · 按首次发现日从新到旧`
+                    : `${liveGroups.length} · newest first`)}
+              </span>
+            </div>
+          );
+        })()}
         <div style={{
           display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12,
           alignItems: "center",
         }}>
+          {isHigh && (
+            <Segmented value={dayScope} onChange={(v) => setDayScope(v as "day" | "all")}
+              label={zh ? "看这一天还是全部" : "This day or all"}
+              options={[
+                { value: "day" as const, label: zh ? "这一天" : "This day",
+                  count: stats.get(selDay)?.n ?? 0, name: "scope_day" },
+                { value: "all" as const, label: zh ? "全部未解决" : "All open",
+                  count: liveGroups.length, name: "scope_all" },
+              ]} />
+          )}
           {!single && (
             <>
               <Chip active={!chip} onClick={() => setChip("")} name="chip_all">
@@ -2218,38 +2230,26 @@ function TriagePage({
               {kinds.map(chipFor)}
             </>
           )}
-          {single && doneRows.length > 0 && (
+          {single && !isHigh && doneRows.length > 0 && (
             <Chip active={!chip} onClick={() => setChip("")} name="chip_all">
               {zh ? "待处置" : "Open"} {openRows.length}
             </Chip>
           )}
           {/* 服务筛选是**单选**（全部 / 某一个服务），画成分段控件而不是可叠加的 chip。 */}
-          {/* 高负载页的严重度筛选（2026-10）：原来是 KPI 区四个可点的大按钮。
-              计数按**台**、只列有数的档位（选中的那档即使变成 0 也留着，否则无法取消）。 */}
-          {single === "high_load" && groups.length > 0 && (
-            <Segmented value={sev} onChange={(v) => setSev(v as Severity | "")}
-              label={zh ? "按严重度筛选" : "Filter by severity"}
-              options={[
-                { value: "" as Severity | "", label: zh ? "全部" : "All", count: groups.length,
-                  name: "sev_all" },
-                ...SEVERITIES.filter((s) => sevFilterCount[s] > 0 || s === sev).map((s) => ({
-                  value: s as Severity | "", label: t(`insp.sev.${s}`),
-                  count: sevFilterCount[s], name: `sev_${s}`,
-                })),
-              ]} />
-          )}
           {tablePage && services.length > 1 && (
             <Segmented value={svc} onChange={setSvc}
               label={zh ? "按服务筛选" : "Filter by service"}
               options={[
-                { value: "", label: zh ? "全部" : "All", count: groups.length,
+                { value: "", label: zh ? "全部" : "All",
+                  count: isHigh ? groupByResource(highBase).length : groups.length,
                   name: "chip_svc_all" },
                 ...services.map(([k, n]) => ({
                   value: k, label: serviceLabel(k), count: n, name: `chip_svc_${k}`,
                 })),
               ]} />
           )}
-          {doneRows.length > 0 && (
+          {/* 高负载页不需要：已解决的按发现日留在那一天里（置灰、沉底）。 */}
+          {!isHigh && doneRows.length > 0 && (
             <Chip active={chip === "resolved"} name="chip_resolved"
               onClick={() => setChip(chip === "resolved" ? "" : "resolved")}>
               {zh ? "已解决" : "Resolved"} {doneRows.length}
@@ -2282,7 +2282,9 @@ function TriagePage({
 
         {/* 🔴 停更提示（2026-10-10）。一行、页面级，不逐行挂。 */}
         {/* 🔴 配置检查页同样会停更（review F-14），不再只在表格页提示。 */}
-        {staleInfo.n > 0 && (
+        {/* 🔴 高负载页不挂这句（2026-11）：每行「现在」一列已写「没有新数据 · X 之后没评估到它」。
+            客户截图里这句与「已持续 18 天」「截至 10/29」叠在一起，读不出要做什么。 */}
+        {staleInfo.n > 0 && !isHigh && (
           <div style={{ marginBottom: 8 }}>
             <Status type="warning">
               {zh
@@ -2305,7 +2307,9 @@ function TriagePage({
           </div>
         )}
         {/* R10.6 + 完整度提示 */}
-        {noJudgment > 0 && (
+        {/* ⚠️ 高负载页逐行写「没有分析 · 可在详情里发起」，不再按条数另挂一句
+            （同一屏「缺判读 15」按台、「另有 21 项」按条，两套口径）。 */}
+        {noJudgment > 0 && !isHigh && (
           <div style={{ fontSize: 12, color: C.muted, marginBottom: 8 }}>
             {t("insp.warn.notAnalysed").replace("{n}", String(noJudgment))}
           </div>
@@ -2345,7 +2349,35 @@ function TriagePage({
         })}
 
         {/* ── 列表 ── */}
-        {shown.length === 0 ? (
+        {isHigh && shown.length === 0 && dayScope === "day" && !q && !svc ? (
+          (() => {
+            const prev = previousDayWithNew(selDay, stats);
+            const run = runMark(highData?.run_days?.find((r) => r.date === selDay));
+            const why = run.mark === "none" ? (zh ? "这一天没有正式巡检。" : "No official run that day.")
+              : run.mark === "failed" ? (zh ? "这一天的巡检失败了。" : "That day's run failed.")
+                : run.mark === "running" ? (zh ? "这一天的巡检还在跑。" : "That day's run is in progress.")
+                  : "";
+            return (
+              <Empty icon="✓" tone={why ? C.amber : C.muted}
+                title={zh ? `${dayTitle(selDay, today, zh)} 没有新发现的高负载资源`
+                  : `Nothing new on ${dayTitle(selDay, today, zh)}`}
+                hint={why || (zh ? `之前就有的问题在「全部未解决」里（${liveGroups.length} 台）。`
+                  : `Earlier findings are under All open (${liveGroups.length}).`)}
+                action={
+                  <div style={{ display: "flex", gap: 8, justifyContent: "center" }}>
+                    {prev && (
+                      <Btn size="small" onClick={() => setDay(prev)}>
+                        {zh ? `看 ${dayTitle(prev, today, zh)}` : `Show ${dayTitle(prev, today, zh)}`}
+                      </Btn>
+                    )}
+                    <Btn size="small" onClick={() => setDayScope("all")}>
+                      {zh ? "看全部未解决" : "Show all open"}
+                    </Btn>
+                  </div>
+                } />
+            );
+          })()
+        ) : shown.length === 0 ? (
           /* ⚠️ `q` 必须传：它是第三个筛选维度，漏掉会让「搜不到」显示成
                 绿色「本轮未发现风险」。`onClear` 也要清它 —— 只清 chip/sev
                 的话点了「清除筛选」列表还是空的，按钮看起来坏了。 */
@@ -2363,7 +2395,8 @@ function TriagePage({
           /* 🔴 高负载页也是表格（2026-10，与闲置页对齐）：一行一台资源、单行、56px。
              同一台多个指标越线 → 一行（最严重那条），其余在指标列挂「+N」、抽屉里切换。 */
           <HighLoadTable rows={shown} zh={zh} t={t} highlight={highlight} goneDate={goneDate}
-            showAccount={acctsInView.length > 1}
+            showAccount={acctsInView.length > 1} today={today}
+            showFirstSeen={dayScope === "all"}
             onOpen={(f) => setManualSnap(f)} isJudged={isJudged} />
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>

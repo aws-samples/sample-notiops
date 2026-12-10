@@ -898,9 +898,20 @@ export async function offboardAccount(accountId) {
   // org 模式没开 → 没有 StackSet 可删，直接走「只清登记」那条路。
   let ss = "";
   try { ss = stackSetName(); } catch { ss = ""; }
+  // 🔴 手动接入的账号（尤其组织外的）**不碰 StackSet**（2026-11-05 多账号审查 C-9）。原来 org 模式
+  //    下一律先 DeleteStackInstances，只认 `StackInstanceNotFoundException` 才走「只清登记」——
+  //    而那个名字只有上面非 org 分支自己造，AWS 的 DeleteStackInstances 错误清单里没有它。
+  //    结果二选一：AWS 抛别的错 → 下线失败，什么都没清；或返回一个空操作 → 账号进 OFFBOARDING →
+  //    REMOVED，成员里那个栈（两个计费的 agent space + 带 support 写权限的角色）留着，却不说。
+  //    判据：`org_onboard_operation_id` 只有一键接入（StackSet）写；`onboard_source` 会被手动回填
+  //    无条件改成 "manual"（见 manualPayloadSave 那段），所以两个一起看 —— 一键接入过、后来又手动
+  //    回填的账号仍按 StackSet 回收。
+  let cfg = null;
+  try { cfg = await getConfigAccount(id); } catch { cfg = null; }
+  const manualOnly = !!cfg && cfg.onboard_source === "manual" && !cfg.org_onboard_operation_id;
   let opId = "";
   try {
-    if (!ss) throw Object.assign(new Error("no stackset"), { name: "StackInstanceNotFoundException" });
+    if (!ss || manualOnly) throw Object.assign(new Error("no stackset"), { name: "StackInstanceNotFoundException" });
     const r = await cf.send(new DeleteStackInstancesCommand({
       StackSetName: ss,
       CallAs: STACKSET_CALL_AS,
@@ -923,7 +934,7 @@ export async function offboardAccount(accountId) {
   }
   // DA 关联实例一并回收（space + trigger 角色）；失败不阻断数据侧下线
   try {
-    if (!DA_STACKSET) throw new Error("no da stackset");
+    if (!DA_STACKSET || manualOnly) throw new Error("no da stackset");
     await cf.send(new DeleteStackInstancesCommand({
       StackSetName: DA_STACKSET,
       CallAs: STACKSET_CALL_AS,
@@ -1267,7 +1278,8 @@ export async function generateLaunchStackUrl(accountId) {
   // ⚠️ 本函数原来**没有** `id === SELF_ACCOUNT` 守卫（只校验 12 位数字），
   //    而同文件列账号时是显式排除部署账号的 —— 两处标准不一致。
   const isSelfAccount = Boolean(sysAcct) && id === String(sysAcct);
-  const devopsBusArn = (wentThroughOneClick || isSelfAccount)
+  // 一键部署（方式 A）没有这条总线 → 不预填（审查 C-14，见 devopsBusPresent）。
+  const devopsBusArn = (wentThroughOneClick || isSelfAccount || !devopsBusPresent())
     ? ""
     : `arn:aws:events:${region}:${sysAcct}:event-bus/${DEVOPS_BUS_NAME}`;
   const launchUrl = `https://${region}.console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/create/review`
@@ -1298,15 +1310,48 @@ export async function generateLaunchStackUrl(accountId) {
     eventForwardingFromOneClick: wentThroughOneClick,
     // ⚠️ 部署账号自己：不填总线 ARN（同账号自转会双投）
     isDeployAccount: isSelfAccount,
+    // 一键部署没有 custom bus：不填总线 ARN（审查 C-14）
+    devopsEventBusPresent: devopsBusPresent(),
   };
+}
+
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/**
+ * Agent Space 输入 → UUID。接受 UUID 或 `arn:aws:aidevops:<region>:<账号>:agentspace/<UUID>`；
+ * 空 → ""。ARN 的账号段必须等于目标账号（贴错账号的 ARN 直接拒，不静默截取）。
+ * 其余形状（space 名字、半截 ARN）抛 bad_request，报错里写明该填哪个 Output。
+ */
+export function normalizeSpaceId(raw, accountId, field) {
+  const v = typeof raw === "string" ? raw.trim() : "";
+  if (!v) return "";
+  if (UUID_RE.test(v)) return v;
+  const m = /^arn:aws[a-z-]*:aidevops:[a-z0-9-]+:([0-9]{12}):agentspace\/([0-9a-fA-F-]{36})$/.exec(v);
+  if (m && UUID_RE.test(m[2])) {
+    if (m[1] !== accountId) {
+      const msg = `${field}: the ARN belongs to account ${m[1]}, not ${accountId}`;
+      throw Object.assign(new Error(msg), { code: "bad_request", userMessage: msg });
+    }
+    return m[2];
+  }
+  const which = field === "inspect_agent_space_id" ? "InspectionAgentSpaceId" : "AgentSpaceId";
+  const msg = `invalid ${field}: 要填 CFN Outputs 里 ${which} 的值（UUID，例如 `
+    + "a1b2c3d4-5678-4abc-9def-0123456789ab），不是 space 名字。";
+  throw Object.assign(new Error(msg), { code: "bad_request", userMessage: msg });
 }
 
 /** 手工回填 Outputs(跨 payer:客户部署完把 AgentSpaceId/TriggerRoleArn 贴回来)+ 校验。 */
 export async function manualPayloadSave(accountId, payload) {
   const id = String(accountId || "").trim();
   if (!/^[0-9]{12}$/.test(id)) throw Object.assign(new Error("invalid_account_id"), { code: "bad_request" });
-  const { agent_space_id, trigger_role_arn } = payload || {};
-  if (!agent_space_id || typeof agent_space_id !== "string") throw Object.assign(new Error("agent_space_id required"), { code: "bad_request" });
+  const { trigger_role_arn } = payload || {};
+  // 🔴 两个 space 字段都先过 `normalizeSpaceId`（2026-12-01 实测）：CFN Outputs 里
+  //    `AgentSpaceArn` 排在 `AgentSpaceId` 上面，客户照着输出填，第一个框贴成了 ARN、
+  //    第二个框贴成了排障 space 的 id。下面那道「两个 space 不能相同」是逐字比较，
+  //    一边 ARN 一边 UUID 就比不出来 —— 存进去的后果见那道检查的注释（排障调查
+  //    全被当成巡检判读，零报错）。所以先归一成 UUID，再比。
+  const agent_space_id = normalizeSpaceId((payload || {}).agent_space_id, id, "agent_space_id");
+  if (!agent_space_id) throw Object.assign(new Error("agent_space_id required"), { code: "bad_request" });
   // 巡检判读用的第二个 space（模板输出 InspectionAgentSpaceId，改动①）。
   //
   // 🔴 **这个字段的读取函数早就存在**（`inspection/adapters/accounts.py::
@@ -1317,8 +1362,7 @@ export async function manualPayloadSave(accountId, payload) {
   //    强制必填会让他们连排障那半都回填不了。空的后果是那个账号不派巡检判读，
   //    而 `enabled_accounts` 仍然会扇出它 —— 采集照跑、判读为空。
   //    那个组合由 executor 侧显式报错兜住（不是静默）。
-  const inspectSpaceId = typeof (payload || {}).inspect_agent_space_id === "string"
-    ? payload.inspect_agent_space_id.trim() : "";
+  const inspectSpaceId = normalizeSpaceId((payload || {}).inspect_agent_space_id, id, "inspect_agent_space_id");
   // 🔴 **贴成排障那个 space 的 id 会静默切断这个账号的排障链路。**
   //
   //    诱因很实：CFN Outputs 里 `AgentSpaceId` 与 `InspectionAgentSpaceId`
@@ -1489,8 +1533,16 @@ export async function testDaConnection(accountId, probe = null) {
   const daRec = await ddb.send(new GetCommand({ TableName: CONFIG_TABLE, Key: { PK: `da#${id}`, SK: "meta" } }));
   const saved = daRec.Item;
   // probe 优先：客户在输入框里填的值。缺任一项时落回已保存的记录。
-  const cfg = (probe && probe.trigger_role_arn && probe.agent_space_id)
-    ? { ...(saved || {}), ...probe }
+  // ⚠️ probe 的 space 也归一（贴 ARN 就截成 UUID）—— 2026-12-01 客户照着 Outputs 把
+  //    AgentSpaceArn 贴进来，这里原样拿去调 GetAgentSpace，得到的是一个读不懂的
+  //    UnauthorizedException，而不是「你贴的是 ARN」。
+  let probeSpace = "";
+  if (probe && probe.agent_space_id) {
+    try { probeSpace = normalizeSpaceId(probe.agent_space_id, id, "agent_space_id"); }
+    catch (e) { return { success: false, step: "AgentSpaceId", error: e?.userMessage || safeErr(e) }; }
+  }
+  const cfg = (probe && probe.trigger_role_arn && probeSpace)
+    ? { ...(saved || {}), ...probe, agent_space_id: probeSpace }
     : saved;
   if (!cfg || !cfg.trigger_role_arn || !cfg.agent_space_id) {
     throw Object.assign(new Error(
@@ -1579,6 +1631,19 @@ const INSPECT_SPACE_ID = process.env.INSPECT_AGENT_SPACE_ID || "";
  */
 const DEVOPS_BUS_NAME = "notiops-devops-events";
 const INSPECT_SPACE_NAME = process.env.INSPECT_AGENT_SPACE_NAME || "";
+
+/**
+ * 这个部署**有没有**那条 custom bus（2026-11-05 多账号审查 C-14）。
+ *
+ * 一键部署（方式 A，`notiops-webchat-standalone-stack.ts`）不建 NotiOpsBackendStack，也就没有
+ * `notiops-devops-events`；它的 DevOps callback 挂在 default bus 上。原来两个生成链接的函数
+ * 无条件拼这条总线 → 成员栈的转发规则指向一个不存在的总线 → 成员调查的报告卡发不到 IM，零报错。
+ * CDK 显式注入 `DEVOPS_EVENT_BUS_PRESENT`：方式 A 是 "false"；老部署没有这个 env → 按「有」
+ * 处理（与改动前相同）。
+ */
+function devopsBusPresent() {
+  return String(process.env.DEVOPS_EVENT_BUS_PRESENT ?? "true").trim().toLowerCase() !== "false";
+}
 
 /**
  * 采集角色的 ARN —— **推导，不让客户手填**。
@@ -1735,13 +1800,33 @@ export async function inspectionCrossAccountStatus(accountId) {
   const { siblingRoleArn } = await import("./role_guard.mjs");
   const legacyName = Boolean(roleArn) && roleArn === siblingRoleArn(expected);
 
-  // ② 的状态：查巡检 space 上有没有指向这个账号的 association。
+  // ② 的状态。
+  //
+  // 🔴 per-account 设计下（2026-11-05 多账号审查 C-5）：判读派发**只用**成员自己的巡检 space
+  //    （`da#<id>.inspect_agent_space_id`，见 inspection/adapters/da_client.py —— 刻意不 fallback 到
+  //    部署账号的 space）。原来这里查的是部署账号巡检 space 上的 association：StackSet 接入的成员
+  //    永远「判读未关联 · 会降级」，「一键关联」还要求确认一个 StackSet 路径根本建不出来的角色；
+  //    手动接入的成员被引导去做一个对判读没有作用的关联。
+  //    所以：da# 行有巡检 space → ② 就是到位的（`own-space`）；da# 行在、但没有巡检 space →
+  //    `no-own-space`（成员栈是旧模板，或回填漏了这一栏 —— 判读对这个账号跑不起来）。
+  //    da# 行都没有（还没做 DevOps Agent 关联）才退回原来那条查询。
+  let ownSpaceId = "";
+  let daRow = null;
+  try {
+    daRow = (await ddb.send(new GetCommand({
+      TableName: CONFIG_TABLE, Key: { PK: `da#${id}`, SK: "meta" },
+    }))).Item || null;
+    ownSpaceId = String(daRow?.inspect_agent_space_id || "").trim();
+  } catch { daRow = null; }
   //
   // ⚠️ 读不到就报 unknown，**不报 false** —— 「没关联」和「我们没权限查」
   //    对客户是不同的动作（一个去关联，一个来找我们）。
   let monitorLinked = null;
   let monitorStatus = "";
-  if (INSPECT_SPACE_ID) {
+  if (daRow) {
+    monitorLinked = Boolean(ownSpaceId);
+    monitorStatus = ownSpaceId ? "own-space" : "no-own-space";
+  } else if (INSPECT_SPACE_ID) {
     try {
       const { DevOpsAgentClient, ListAssociationsCommand } =
         await import("@aws-sdk/client-devops-agent");
@@ -1791,8 +1876,10 @@ export async function inspectionCrossAccountStatus(accountId) {
     monitorAssociation: {
       // null = 查不到（无权/SDK 缺），不是「没关联」
       linked: monitorLinked,
-      /** "" | valid | invalid | pending-confirmation */
+      /** "" | valid | invalid | pending-confirmation | own-space | no-own-space（后两个见上，审查 C-5） */
       status: monitorStatus,
+      /** 成员自己的巡检 space（判读真正派进去的那个）；空 = 没有 / 不适用。 */
+      ownSpaceId,
       /** 模板建出来的角色名是固定的，所以能推导 —— 不让客户手贴 */
       expectedRoleArn: inspectionMonitorRoleArn(id, sysAcct),
     },
@@ -1937,8 +2024,9 @@ export async function generateCollectionStackUrl(accountId) {
   // ⚠️ event bus 名字与 CDK 里那个 custom bus 一致（`notiops-devops-events`）。
   //    写错的表现是 CFN 创建成功但事件转发规则指向一个不存在的 bus，
   //    而巡检采集（这个模板的主要目的）照常工作 —— 所以错了不容易发现。
-  const busArn =
-    `arn:aws:events:${region}:${sysAcct}:event-bus/notiops-devops-events`;
+  // 一键部署（方式 A）没有这条总线 → 留空，模板不建转发规则（审查 C-14，见 devopsBusPresent）。
+  const busArn = devopsBusPresent()
+    ? `arn:aws:events:${region}:${sysAcct}:event-bus/${DEVOPS_BUS_NAME}` : "";
 
   const launchUrl =
     `https://${region}.console.aws.amazon.com/cloudformation/home?region=${region}#/stacks/create/review`

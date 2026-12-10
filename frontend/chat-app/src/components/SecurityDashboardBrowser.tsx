@@ -2,7 +2,8 @@ import { useState } from "react";
 import { useLocale } from "../i18n";
 import SecurityDashboard from "./SecurityDashboard";
 import type { SecurityDashboardData } from "../api/security";
-import { IconSecurity, IconInvestigate, IconChangelog, IconInspection } from "./icons";
+import { IconSecurity, IconInvestigate, IconChangelog, IconInspection, IconCostSpike } from "./icons";
+import SecurityFindingsPanel from "./security/SecurityFindingsPanel";
 
 /**
  * Security 仪表盘「两栏浏览器」—— 仿「通知」主题:左侧列各仪表盘,右侧显示选中项的完整内容。
@@ -28,6 +29,10 @@ interface Dash {
 }
 
 const DASHBOARDS: Dash[] = [
+  // 安全日报一期：全组织 GuardDuty + Inspector 高危 findings（从委派管理员账号读）。
+  // 不走 SecurityDashboard（那是按当前账号的单账号视图），右侧换成 SecurityFindingsPanel。
+  // 能力节点带 requiresEnv=SECURITY_TABLE：一键部署上这一项不会出现。
+  { id: "findings", zh: "高危发现（全组织）", en: "Org findings", cap: "nav:security:findings" },
   { id: "ta-security", zh: "TA 安全建议", en: "TA Security", cap: "nav:security:ta-security" },
   { id: "hub-score", zh: "Security Hub", en: "Security Hub", cap: "nav:security:hub-score" },
   // GuardDuty 面板 2026-09-11 才接进目录。在这之前 SecurityDashboard 里那一段
@@ -38,6 +43,7 @@ const DASHBOARDS: Dash[] = [
 ];
 
 const ICONS: Record<string, React.ReactNode> = {
+  "findings": <IconCostSpike size={16} />,
   "ta-security": <IconSecurity size={16} />,
   "hub-score": <IconInvestigate size={16} />,
   "guardduty": <IconInspection size={16} />,
@@ -92,7 +98,11 @@ export default function SecurityDashboardBrowser({
 
       {/* 右侧:选中仪表盘的完整内容 */}
       <div className="notif-content">
-        {sel ? (
+        {sel === "findings" ? (
+          /* 全组织视图：不吃顶栏的账号选择器（行按账号可见性过滤，账号是列，不是范围）。
+             抽屉里的「忽略」只给管理员（后端 /admin/* 同样要 nav:admin）。 */
+          <SecurityFindingsPanel canAdmin={!!can?.("nav:admin")} />
+        ) : sel ? (
           <SecurityDashboard dashboardId={sel} data={data} can={can}
             accountId={accountId} accounts={accounts} onInvestigate={onInvestigate} onReload={onReload} />
         ) : (

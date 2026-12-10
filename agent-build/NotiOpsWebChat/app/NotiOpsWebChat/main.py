@@ -203,11 +203,15 @@ B) **当 Web search = OFF 时**，优先级 = **AWS 文档 MCP > 模型自身知
 - **成本数据源的降级链（不许把用户堵住）**：客户 CUR 行级明细（`list_cost_tools` /
   `call_cost_tool`）是**可选数据源**——本部署可能没配（这两个工具就不存在）、也可能临时挂了
   （返回带 `error` + `fallback` 的对象）。**任何一种情况都不要说"查不了"**，按顺序降级：
-  ①客户 CUR（行级、可对账） → ②CE 官方成本工具（聚合、部署账号） → ③`call_aws` /
+  ①客户 CUR（行级、可对账） → ②CE 官方成本工具（聚合，按调用方账号的视角） → ③`call_aws` /
   `aws_readonly`（任意只读 AWS API）。用**拿得到的那一层**作答，并**明确说明口径变了**：
-  行级明细此刻不可用、这次用的是哪个数据源、因此是聚合/部署账号口径、可能与账单对不齐。
+  行级明细此刻不可用、这次用的是哪个数据源、因此是聚合口径、可能与账单对不齐。
   ⚠️ 绝不能把 CE 的数字当成 CUR 行级数字端上去，也绝不编数。反向同理：CE 能答的聚合问题
   别绕去 CUR（更慢、更贵）。
+- **CE 的口径取决于调用方账号**（2026-11-05 多账号审查 B-7）：部署账号若是 **AWS Organizations
+  管理账号**（多账号部署的默认形态），CE 不加过滤返回的是**整个组织的合并成本**，不是部署账号
+  自己的。用户问「本账号 / 部署账号花了多少」→ 查询时加 `LINKED_ACCOUNT = <部署账号号>` 过滤；
+  没法加过滤时，答案里写明「这是组织合并口径」。绝不能把组织合计说成某一个账号的花费。
 - **RDS / 数据库巡检**：你**有只读工具**实时读取用户账号的 RDS 现状——`rds_list_instances`
   （列实例）、`rds_describe_instance`（单实例健康明细：Multi-AZ/备份/存储自动扩展/加密/公开访问等）、
   `rds_recent_events`（近期故障切换/重启等事件）、`rds_metrics`（CPU/连接/存储/延迟等 CloudWatch 指标）。
@@ -700,10 +704,15 @@ def _with_acct(result: dict, account: str | None) -> dict:
         result.setdefault("account_queried", account or "(deployment account)")
     return result
 
-def _propose(action: dict) -> dict:
+def _propose(action: dict, account: str | None = None) -> dict:
     """登记一个待用户确认的写操作；返回给模型的提示（告诉它已提请用户确认，勿假定已执行）。
-    把当前目标账号一并记进 action，BFF 执行时按该账号 AssumeRole。"""
-    action.setdefault("account_id", _acct() or "")
+    把目标账号一并记进 action，BFF 执行时按该账号 AssumeRole。
+
+    `account`：工具已经用 `_resolve_acct(explicit)` 解析好的账号（用户点名的 > 会话账号）。
+    🔴 不传 = 会话账号，**只给不收 account_id 的老工具用**（2026-11-05 审查 B-1：写工具原来
+       一律盖会话账号的章，用户说「在 677 开个 case」时 capability 探的是部署账号、案例也
+       开在部署账号）。"""
+    action.setdefault("account_id", (account if account is not None else _acct()) or "")
     lst = _proposed_actions.get()
     if lst is None:
         lst = []
@@ -759,16 +768,26 @@ def support_case_communications(case_id: str, account_id: str = "") -> dict:
 _case_tools.append(support_case_communications)
 
 @tool
-def support_list_services() -> dict:
+def support_list_services(account_id: str = "") -> dict:
     """List AWS services + category codes available for opening a case.
-    Call this before proposing to create a case, to pick serviceCode/categoryCode."""
-    return _cases.list_services(account_id=_acct())
+    Call this before proposing to create a case, to pick serviceCode/categoryCode.
+    account_id: the 12-digit account the case will be opened in, if the user named one."""
+    try:
+        acct = _resolve_acct(account_id)
+    except ValueError as e:
+        return {"error": str(e)}
+    return _with_acct(_cases.list_services(account_id=acct), acct)
 _case_tools.append(support_list_services)
 
 @tool
-def support_list_severities() -> dict:
-    """List valid severity levels for the account's support plan."""
-    return _cases.list_severity_levels(account_id=_acct())
+def support_list_severities(account_id: str = "") -> dict:
+    """List valid severity levels for the account's support plan.
+    account_id: the 12-digit account the case will be opened in, if the user named one."""
+    try:
+        acct = _resolve_acct(account_id)
+    except ValueError as e:
+        return {"error": str(e)}
+    return _with_acct(_cases.list_severity_levels(account_id=acct), acct)
 _case_tools.append(support_list_severities)
 
 # —— 写操作：propose-only（人工确认后由 BFF 执行）——
@@ -818,7 +837,8 @@ def _case_unavailable(cap: dict) -> dict:
 @tool
 def support_case_create(subject: str = "", body: str = "", service_code: str = "",
                         category_code: str = "", severity_code: str = "",
-                        language: str = "", issue_type: str = "") -> dict:
+                        language: str = "", issue_type: str = "",
+                        account_id: str = "") -> dict:
     """POP an editable "create support case" card. Call this **immediately** when the user
     wants to open a case — do NOT pre-call list_services/list_severities, do NOT interrogate
     the user, do NOT recite their history. The card has dropdowns for service / severity /
@@ -833,14 +853,21 @@ def support_case_create(subject: str = "", body: str = "", service_code: str = "
         never guess blindly and never query tools just to guess.
       - category_code / severity_code / language: leave "" unless the user stated them; the
         card provides pickers and sensible defaults.
+      - account_id: **REQUIRED whenever the user names the AWS account to open the case in**
+        (12 digits, e.g. "open a case in 444455556666"). Leave "" to use the session's account.
     If the account cannot open cases at all (support plan / permissions), this returns
     `case_creation_unavailable` + a `message` to relay instead of a card — say it plainly and stop.
     Returns an editable form proposal (type=create_case_form)."""
     # 先探一次"这个账号能不能开 case"（15 分钟缓存，通常 0 次额外 API 调用）：不通就当场
     # 说清楚，而不是弹一张客户填完才发现建不了的卡。
-    cap = _cases.case_capability(account_id=_acct())
+    # 探的是**解析后**的账号（用户点名的 > 会话账号），卡片也盖这个账号的章（审查 B-1）。
+    try:
+        acct = _resolve_acct(account_id)
+    except ValueError as e:
+        return {"error": str(e)}
+    cap = _cases.case_capability(account_id=acct)
     if not cap.get("ok"):
-        return _case_unavailable(cap)
+        return _with_acct(_case_unavailable(cap), acct)
     lang = language or ("en" if _is_probably_english(subject + " " + body) else "zh")
     return _propose({"type": "create_case_form",
                      "summary": _dv(f"创建 case：{subject}", f"Create case: {subject}"),
@@ -848,13 +875,15 @@ def support_case_create(subject: str = "", body: str = "", service_code: str = "
                                 "service_code": service_code, "category_code": category_code,
                                 "severity_code": (severity_code or "normal"),
                                 "issue_type": (issue_type or "technical"),
-                                "language": lang, "background": body, "source": "cases"}})
+                                "language": lang, "background": body, "source": "cases"}},
+                    account=acct)
 
-def _resolve_service(service_text: str) -> dict:
+def _resolve_service(service_text: str, account_id: str | None = None) -> dict:
     """把用户写的服务词(如"EC2"/"RDS Aurora")解析成 AWS Support 真实 serviceCode +
     该服务下第一个 category。**确定性**用真实目录 describe-services 做 token 重叠匹配,
-    绝不让模型编 code。返回 {service_code, category_code, service_name, matched:bool}。"""
-    svc = _cases.list_services(account_id=_acct())
+    绝不让模型编 code。返回 {service_code, category_code, service_name, matched:bool}。
+    `account_id`：用哪个账号的凭证拉目录（计划闸门按调用方账号判）；缺省 = 会话账号。"""
+    svc = _cases.list_services(account_id=account_id if account_id is not None else _acct())
     services = svc.get("services", []) if isinstance(svc, dict) else []
     txt = (service_text or "").lower()
     toks = [t for t in _re.split(r"[^a-z0-9]+", txt) if len(t) > 1]
@@ -875,7 +904,8 @@ def _resolve_service(service_text: str) -> dict:
 @tool
 def create_case_from_template(subject: str, service_text: str = "", problem: str = "",
                               resource_ids: str = "", severity: str = "",
-                              language: str = "", case_type: str = "") -> dict:
+                              language: str = "", case_type: str = "",
+                              account_id: str = "") -> dict:
     """用于 **markdown 模版建案流程**(客户把填好的模版发回时调用,不弹可编辑卡)。
     本工具会:①用真实服务目录把 service_text(如"EC2")解析成合法 serviceCode+category
     (不用你猜)②按最佳实践拼案例正文 ③返回一个**只读预览**(create_case_review),客户在
@@ -884,17 +914,22 @@ def create_case_from_template(subject: str, service_text: str = "", problem: str
     参数(从模版解析):
       subject 主题;service_text 用户写的服务词原样;problem 问题描述;resource_ids 资源ID(可选);
       severity low/normal/high/urgent/critical;language zh/en;
-      case_type technical(技术)/customer-service(账单账户)/service-limit-increase(提高限制)。"""
+      case_type technical(技术)/customer-service(账单账户)/service-limit-increase(提高限制);
+      account_id 用户点名的 12 位账号(要开在哪个账号);没点名留空 = 会话账号。"""
     if not subject.strip() and not problem.strip():
         return {"ok": False, "message": _dv(
             "模版信息不足(缺主题或问题描述),请补全后再发。",
             "Template is incomplete (missing subject or problem description); please complete it and resend.")}
     # 同 support_case_create：账号开不了 case 就直接说，别让客户以为是"服务名没写对"
     # —— 计划不足时 _resolve_service 拿不到服务目录，只会 matched=False，误导性极强。
-    cap = _cases.case_capability(account_id=_acct())
+    try:
+        acct = _resolve_acct(account_id)
+    except ValueError as e:
+        return {"error": str(e)}
+    cap = _cases.case_capability(account_id=acct)
     if not cap.get("ok"):
-        return _case_unavailable(cap)
-    resolved = _resolve_service(service_text)
+        return _with_acct(_case_unavailable(cap), acct)
+    resolved = _resolve_service(service_text, acct)
     it = case_type if case_type in ("technical", "customer-service", "service-limit-increase") else "technical"
     sev = severity if severity in ("low", "normal", "high", "urgent", "critical") else "normal"
     lang = language if language in ("zh", "en", "ja", "ko") else ("en" if _is_probably_english(subject + problem) else "zh")
@@ -916,26 +951,40 @@ def create_case_from_template(subject: str, service_text: str = "", problem: str
             "service_matched": resolved["matched"],
             "severity_code": sev, "issue_type": it, "language": lang, "source": "template",
         },
-    })
+    }, account=acct)
     return prop
 _case_tools.append(create_case_from_template)
 
 
 @tool
-def support_case_reply(case_id: str, body: str) -> dict:
+def support_case_reply(case_id: str, body: str, account_id: str = "") -> dict:
     """PROPOSE adding a reply/communication to an existing case (does NOT execute
-    immediately). User must confirm in the UI before it is sent."""
+    immediately). User must confirm in the UI before it is sent.
+    account_id: the 12-digit account the case belongs to — pass the same account you read the
+    case from (the `account_queried` of support_case_get / support_cases_list). Case ids only
+    exist inside their own account."""
+    try:
+        acct = _resolve_acct(account_id)
+    except ValueError as e:
+        return {"error": str(e)}
     return _propose({"type": "add_communication",
                      "summary": _dv(f"回复 case {case_id}", f"Reply to case {case_id}"),
-                     "params": {"case_id": case_id, "communication_body": body}})
+                     "params": {"case_id": case_id, "communication_body": body}},
+                    account=acct)
 
 @tool
-def support_case_resolve(case_id: str) -> dict:
+def support_case_resolve(case_id: str, account_id: str = "") -> dict:
     """PROPOSE resolving/closing a case (does NOT execute immediately).
-    User must confirm in the UI before it is closed."""
+    User must confirm in the UI before it is closed.
+    account_id: the 12-digit account the case belongs to (same rule as support_case_reply)."""
+    try:
+        acct = _resolve_acct(account_id)
+    except ValueError as e:
+        return {"error": str(e)}
     return _propose({"type": "resolve_case",
                      "summary": _dv(f"关闭 case {case_id}", f"Resolve case {case_id}"),
-                     "params": {"case_id": case_id}})
+                     "params": {"case_id": case_id}},
+                    account=acct)
 
 for _t in (support_case_create, support_case_reply, support_case_resolve):
     _case_tools.append(_t)
@@ -3170,7 +3219,11 @@ async def invoke(payload, context):
     # 本轮目标账号（前端账号选择器 → BFF payload.account_id）。缺省=部署账号。
     _active_account.set(str(payload.get("account_id") or ""))
     # 可见性 RBAC：BFF 计算后下发；缺省 "*"（老 BFF 兼容）
-    _allowed_accounts.set(str(payload.get("allowed_accounts") or "*"))
+    # 🔴 只有键**不存在**（老 BFF）才当 "*"。键在但为空串 = 「仅部署账号」的用户 ——
+    #    以前 `or "*"` 把它翻成了不受限（2026-11-05 审查 A-3，P0）。空串按 "none" 哨兵处理：
+    #    显式点名一律拒绝，会话选择器的部署账号（`_acct()` 为空）照常可用。
+    _raw_allowed = payload.get("allowed_accounts")
+    _allowed_accounts.set("*" if _raw_allowed is None else (str(_raw_allowed).strip() or "none"))
 
     # ── P2a：寒暄/问候快路径 ──
     # 明确的问候/致谢（hi/你好/谢谢…）不该走 agentic loop、也不该带整套工具 schema

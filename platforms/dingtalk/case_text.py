@@ -56,7 +56,7 @@ from core.support_logic import (
     issue_type_label, severity_label,
 )
 
-from platforms.common import im_markdown
+from platforms.common import account_picker, im_markdown
 from platforms.dingtalk import dt_messages, sender
 
 logger = logging.getLogger(__name__)
@@ -526,10 +526,13 @@ def start_create(raw_text: str, *, chat_id: str = "", user_id: str = "",
     「确认」才发现"这个账号是 Basic 计划"是最差的体验。与另外两家同判据。
     """
     locale = _normalize_locale(locale)
-    cap = support_logic.case_capability(account_id)
-    if not cap.get("ok"):
-        return _cap_refusal(cap, account_id, locale)
+    target = _case_target(account_id, locale)
+    if target.account is None:
+        return _target_refusal(target, account_id, locale)
+    cap, notice, account_id = target.cap, _target_notice(target, locale), target.account
     body_text, overrides, warnings = _parse_create_args(raw_text, locale)
+    if notice:
+        warnings = [notice, *warnings]
     if not body_text:
         return _send(dt_messages.text_message(
             i18n.t("im.dt.case.usage", locale), locale))
@@ -543,7 +546,8 @@ def start_create(raw_text: str, *, chat_id: str = "", user_id: str = "",
         # 弹窗 —— 所以引导做成一张**可复制的纯文本模版**：他改完整段发回来，由
         # `maybe_handle_form` 接住（0 token，全程不过模型）。
         return _send_create_form(locale=locale, account_id=account_id,
-                                 chat_id=chat_id, user_id=user_id, cap=cap)
+                                 chat_id=chat_id, user_id=user_id, cap=cap,
+                                 prefix=notice)
     if not chat_id or not user_id:
         logger.warning("dingtalk case create: missing chat/user — refusing")
         return _info(i18n.t("case.create.fail_title", locale, code="NoSession"),
@@ -558,6 +562,27 @@ def start_create(raw_text: str, *, chat_id: str = "", user_id: str = "",
         account_id=account_id, operator_name=operator_name, locale=locale)
     _put_pending(chat_id, user_id, draft)
     return _send_draft(draft, warnings, locale)
+
+
+def _case_target(account_id: str, locale: str):
+    """会话账号开不了案例时回落到第一个开得了的已启用账号（与飞书 / Slack 同一份判据，
+    `account_picker.choose_case_target`）。钉钉没有下拉，所以回落的结果直接就是草稿的账号，
+    并在消息顶上写一句说明（`_target_notice`）。"""
+    return account_picker.choose_case_target(
+        account_id, deploy=im_accounts.deploy_account_id(), locale=locale)
+
+
+def _target_notice(target, locale: str) -> str:
+    return account_picker.switch_notice(target, locale,
+                                        deploy=im_accounts.deploy_account_id())
+
+
+def _target_refusal(target, account_id: str, locale: str) -> bool:
+    """一个账号都开不了：多账号时逐个写原因，单账号时与之前同一句。"""
+    if len(target.refusals) > 1:
+        return _info(i18n.t("case.target.none_title", locale),
+                     account_picker.refusal_body(target, locale), locale)
+    return _cap_refusal(target.cap, account_id, locale)
 
 
 def _cap_refusal(cap: dict, account_id: str, locale: str) -> bool:
@@ -811,6 +836,13 @@ def _issue_type_spec(locale: str) -> dict:
                        for c in ISSUE_TYPE_CODES], DEFAULT_ISSUE_TYPE)
 
 
+def _service_spec_for(account_id: str, locale: str) -> dict:
+    """`_service_spec`，目录用 `account_id`（空 = 部署账号）的凭证去拉 —— 与发模版时
+    同一个账号，编号才对得上。"""
+    with case_classifier.catalog_account(account_id):
+        return _service_spec(locale)
+
+
 def _service_spec(locale: str) -> dict:
     """「涉及服务」那一行：`0 自动判断 / 1 ec2 / … / 20 opensearch`。
 
@@ -881,11 +913,14 @@ def _send_create_form(*, locale: str, account_id: str = "", chat_id: str = "",
     locale = _normalize_locale(locale)
     if cap is None:
         cap = support_logic.case_capability(account_id)
+    # 模版里的「常用服务」编号来自 Support 服务目录 —— 用目标账号的凭证去拉。
+    with case_classifier.catalog_account(account_id):
+        form_body = _form_body(locale, cap)
     body = _compose(
         _account_banner(account_id, locale),
         prefix,
         i18n.t("im.dt.case.form.instruction", locale),
-        _form_body(locale, cap),
+        form_body,
         i18n.t("im.dt.case.form.footer", locale),
     )
     if chat_id and user_id:
@@ -1023,10 +1058,15 @@ def _handle_form(parsed: dict, *, chat_id: str, user_id: str, locale: str,
     """填好的模版 → 草稿确认卡。**这里不开工单**，回「确认」才开。"""
     fields = parsed["fields"]
     warnings: list[str] = []
-    cap = support_logic.case_capability(account_id)
-    if not cap.get("ok"):
-        # 与 `start_create` 同判据：这个账号这条路从头到尾不通，就别让他再改一遍模版。
-        return _cap_refusal(cap, account_id, locale)
+    # 与 `start_create` 同判据（含回落）：模版发出去时已经回落过的话，这里得到的是同一个
+    # 账号（`case_capability` 有 15 分钟缓存），否则用户填回模版又被会话账号拒一次。
+    target = _case_target(account_id, locale)
+    if target.account is None:
+        return _target_refusal(target, account_id, locale)
+    cap, account_id = target.cap, target.account
+    notice = _target_notice(target, locale)
+    if notice:
+        warnings.append(notice)
     # 问题描述那一行的值 + 后面所有认不出标签的行。模版明写了"可以换行多写几段"，
     # 而绝大多数人是在 `问题描述:` 下面另起一行写的 —— 那些行都在 `extra` 里。
     description = "\n".join(
@@ -1061,7 +1101,8 @@ def _handle_form(parsed: dict, *, chat_id: str, user_id: str, locale: str,
                               _issue_type_spec(locale),
                               label=_form_label("issue_type", locale),
                               locale=locale, warnings=warnings),
-        service=_read_service(fields.get("service", ""), _service_spec(locale),
+        service=_read_service(fields.get("service", ""),
+                              _service_spec_for(account_id, locale),
                               locale=locale, warnings=warnings),
         # 模版里没有「类别」那一栏：它必须在**已定下来的服务**名下反查，多一栏
         # 让人手打只会填出匹配不上的值（`apply_case_overrides` 会退回通用类别）。

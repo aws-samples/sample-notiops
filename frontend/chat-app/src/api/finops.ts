@@ -190,6 +190,16 @@ export interface FinopsDashboard {
   potentialSavings?: PotentialSavings;
   /** 可选：存量 BFF 不返回 → 整卡不渲染（不显示一排 0）。 */
   dailyAnomaly?: DailyAnomaly;
+  /** 选中的成员账号（空 = 部署账号 / 组织视图）。 */
+  accountScope?: string;
+  /** 成本数实际来自哪个账号的账单（payer / 部署账号 / 成员自己）。 */
+  costDataSourceAccountId?: string;
+  /** 不能按账号过滤、仍是组织合计口径的板块（2026-11-05 多账号审查 C-1：原来前端从不显示）。 */
+  orgOnlySections?: string[];
+  /** `member` = 跨 Payer 成员，用它自己的凭证读它自己的账单；`payer` = payer 账单 + 账号过滤。 */
+  costScopeSource?: "payer" | "member";
+  /** 成员不在 payer 组织里、又拿不到它的凭证：下面的成本数不是它的。 */
+  costScopeUnreachable?: boolean;
 }
 
 const EMPTY: FinopsDashboard = {

@@ -23,8 +23,13 @@
 """
 from __future__ import annotations
 
+import logging
+from dataclasses import dataclass, field
+
 from core import i18n
 from core import im_accounts
+
+logger = logging.getLogger(__name__)
 
 #: 选项标签里账号号与名字之间的分隔符（与落款 `im_footer.SEP` 视觉一致）。
 _SEP = " · "
@@ -133,5 +138,132 @@ def resolve_choice(picked: str, *, stamped: str = "",
     return p
 
 
-__all__ = ["MAX_LABEL", "allowed_ids", "initial_index", "options",
-           "resolve_choice"]
+# ---------------------------------------------------------------------------
+# 开案例的目标账号（2026-11-05）
+# ---------------------------------------------------------------------------
+# 698 现网复现、客户同时报：会话账号默认是部署账号，三个平台的 `start_create` 都是
+# 「先探会话账号 → 不通就回一张红卡结束」。部署账号开不了案例时（没有支持计划、角色缺
+# Support 权限……），带账号下拉的表单**一次都发不出来** —— 而别的已启用账号多半开得了。
+# 客户看到的是「配了七八个账号，开案例却只能开在一个开不了的账号上」。
+#
+# 现在：会话账号通的话行为与之前逐字相同（不多探一次）。不通、且是多账号部署时，按
+# 下拉的顺序（部署账号第一，其余按号码）把别的账号探一遍，默认选第一个通的，并把
+# 开不了的账号在选项上标出原因。一个都不通才回红卡，而且红卡逐个写清每个账号的原因。
+# `case_capability` 自己有 15 分钟缓存，所以这一圈探测只有第一次真的打 API。
+
+#: 探其它账号的总时长上限（秒）。顺序探而不是并发：跨账号路径在默认 boto3 session 上
+#: 建 STS client，多线程同时建 client 有已知的竞态。7~8 个账号顺序探一圈约 3~4 秒，
+#: 只在会话账号不通时发生一次（之后命中缓存）；超出预算的账号不标注、也不会被选中。
+PROBE_BUDGET_SEC = 12.0
+
+
+@dataclass(frozen=True)
+class CaseTarget:
+    """`choose_case_target` 的结论。
+
+    Attributes:
+      account: 开到哪个账号（**空串 = 部署账号**，`ImMessage.account_id` 的契约）；
+        `None` = 没有一个账号开得了。
+      cap: 选中那个账号的 `case_capability` 结论（`account is None` 时是会话账号的）。
+      options: 下拉选项（开不了的账号已标注原因）。空 = 不渲染下拉。
+      switched_from: 回落之前的会话账号号（12 位；没回落为空）。
+      switched_reason: 会话账号开不了的原因码（`support_plan_required` 等）。
+      refusals: `account is None` 时每个探过的账号与它的结论，给红卡逐条写原因。
+    """
+    account: str | None
+    cap: dict
+    options: list[tuple[str, str]] = field(default_factory=list)
+    switched_from: str = ""
+    switched_reason: str = ""
+    refusals: tuple[tuple[str, dict], ...] = ()
+
+
+def reason_text(cap: dict | None, locale: str) -> str:
+    """一个账号开不了案例的短原因（给选项标注、回落说明、红卡逐条用）。"""
+    reason = str((cap or {}).get("reason") or "")
+    key = f"case.target.reason.{reason}"
+    txt = i18n.t(key, locale)
+    return txt if txt and txt != key else i18n.t("case.target.reason.other", locale)
+
+
+def choose_case_target(current: str, *, deploy: str, locale: str = "zh",
+                       probe=None, clock=None) -> CaseTarget:
+    """会话账号开不了案例时，回落到第一个开得了的已启用账号。**永不抛。**
+
+    `probe` / `clock` 只给测试注入；生产里是 `support_logic.case_capability` 与
+    `time.monotonic`。
+    """
+    if probe is None:
+        from core import support_logic          # 懒加载：本模块被纯渲染测试直接 import
+        probe = support_logic.case_capability
+    if clock is None:
+        import time
+        clock = time.monotonic
+    cur = (current or "").strip()
+    d = (deploy or "").strip()
+    cur_id = cur or d
+    cap = probe(cur)
+    opts = options(locale, deploy=d)
+    if cap.get("ok"):
+        return CaseTarget(account=cur, cap=cap, options=opts)
+    if not opts:
+        return CaseTarget(account=None, cap=cap, refusals=((cur_id, cap),))
+
+    results: dict[str, dict] = {cur_id: cap}
+    chosen: tuple[str, dict] | None = None
+    start = clock()
+    for acct, _lbl in opts:
+        if acct in results:
+            continue
+        if clock() - start > PROBE_BUDGET_SEC:
+            logger.warning("choose_case_target: probe budget exhausted, %d left unprobed",
+                           sum(1 for a, _ in opts if a not in results))
+            break
+        try:
+            c = probe("" if acct == d else acct)
+        except Exception as e:                    # noqa: BLE001 — 探针本身不该抛，兜一下
+            logger.warning("choose_case_target: probe failed: %s", type(e).__name__)
+            continue
+        results[acct] = c
+        if c.get("ok") and chosen is None:
+            chosen = (acct, c)
+
+    def _annotate(acct: str, lbl: str) -> str:
+        c = results.get(acct)
+        if c is None or c.get("ok"):
+            return lbl
+        tag = i18n.t("case.target.tag_unavailable", locale, reason=reason_text(c, locale))
+        return f"{lbl}{_SEP}{tag}"[:MAX_LABEL]
+
+    annotated = [(a, _annotate(a, lbl)) for a, lbl in opts]
+    if chosen is None:
+        return CaseTarget(account=None, cap=cap, options=annotated,
+                          refusals=tuple((a, results[a]) for a, _ in opts if a in results))
+    acct, c = chosen
+    logger.info("choose_case_target: session account cannot open cases (%s) — "
+                "defaulting to another enabled account", cap.get("reason") or "?")
+    return CaseTarget(account="" if acct == d else acct, cap=c, options=annotated,
+                      switched_from=cur_id, switched_reason=str(cap.get("reason") or ""))
+
+
+def switch_notice(target: CaseTarget, locale: str, *, deploy: str = "") -> str:
+    """回落时卡片上那一行说明；没回落返回 `""`。"""
+    if not target.switched_from or target.account is None:
+        return ""
+    return i18n.t("case.target.switched", locale,
+                  from_account=target.switched_from,
+                  reason=reason_text({"reason": target.switched_reason}, locale),
+                  to_account=target.account or (deploy or "").strip())
+
+
+def refusal_body(target: CaseTarget, locale: str) -> str:
+    """一个账号都开不了时红卡的正文：逐个账号写原因。"""
+    rows = "\n".join(i18n.t("case.target.none_row", locale, account=a,
+                            reason=reason_text(c, locale))
+                     for a, c in target.refusals if a)
+    return i18n.t("case.target.none_body", locale, rows=rows)
+
+
+__all__ = ["MAX_LABEL", "CaseTarget", "allowed_ids", "choose_case_target",
+           "initial_index", "options", "reason_text", "refusal_body",
+           "resolve_choice", "switch_notice"]

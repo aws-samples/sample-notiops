@@ -162,6 +162,16 @@ export interface FindingRow {
   /** 有没有 DA 判读。列表不带全文（每条 1~3KB），详情页单独取。 */
   has_judgment: boolean;
   /**
+   * AI 建议（2026-11，BFF `adviceOf`）：判读正文里的 `summary` 与第一条
+   * `recommended_action`，各 ≤ 120 字。只在正文**是这一条自己的**时给，否则空串。
+   * 高负载表格的「AI 建议」一列读它 —— 不再写「确有劣化 / 预期行为」这类分类词。
+   * 老 BFF 不给 → undefined。
+   */
+  ai_summary?: string;
+  ai_action?: string;
+  /** `yes` / `no` / `unknown` / 空串。 */
+  ai_downtime?: string;
+  /**
    * 7.9a skill 门禁的结论（D22）——「这条判读的方法论生效了吗」。
    *
    * 🔴 **三态，`null` 不可折成 `false`。**
@@ -407,6 +417,27 @@ export interface FindingsData {
   inspection_enabled?: boolean;
   /** `{<账号>: {ok, reason}}`：「深入分析」在这个账号上走不走得通。 */
   judge_ready?: Record<string, { ok: boolean; reason: string }>;
+  /**
+   * 读侧的「今天」（UTC，与 `first_seen_date` / `last_run_date` 同一个时钟）。
+   * ⚠️ 判「今天新发现 / 今天的值」用它，不用浏览器本地日期 —— 北京时间 0~8 点
+   *    浏览器已是明天，而巡检数据还是 UTC 的今天。老 BFF 不给 → undefined。
+   */
+  today?: string;
+  /**
+   * 高负载页日历：最近 35 天每天的巡检情况（BFF `runDaysOf`）。
+   * `null` = 读不到（日历不标「没有巡检」，而不是全标）；其余页恒 `null`。
+   */
+  run_days?: RunDay[] | null;
+}
+
+/** 某一天有几个账号跑过正式巡检。见 BFF `runDaysOf`。 */
+export interface RunDay {
+  date: string;
+  /** 那天应该跑的账号数（窗口里第一次有正式轮那天之后才算）。 */
+  expected: number;
+  ran: number;
+  running: number;
+  failed: number;
 }
 
 export interface OverviewData {

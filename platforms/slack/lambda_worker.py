@@ -51,7 +51,7 @@ from core import ddb_state
 from core import i18n
 from core import im_accounts
 from core import locale_resolver
-from platforms.common import lambda_deadline, quoted_context, router
+from platforms.common import lambda_deadline, quoted_context, router, security_hook
 from platforms.common.im_types import ImMessage
 from platforms.slack import caps as caps_mod
 from platforms.slack import im_blocks
@@ -230,11 +230,17 @@ def _handle_message(payload: dict) -> None:
     if not im.is_direct and im.root_message_id:
         ddb_state.mark_bot_thread(PLATFORM, im.root_message_id)
 
+    # 安全日报命令：只在日报频道里、只认固定写法，认不出就原样往下走（security_hook.py）。
+    if security_hook.maybe_handle(im, _CAPS, platform=PLATFORM):
+        return
+
     im = _finalize_locale(im)
     im = _attach_quoted(im)
     router.dispatch(
         im, _CAPS,
         refusal_text=i18n.t("out_of_scope.change_request", im.locale),
+        # 这句话里点名了别的已启用账号 → 这一轮改问它（不改会话设置）。
+        mention_resolver=im_accounts.resolve_mention,
     )
 
 
@@ -290,6 +296,8 @@ def _handle_slash(payload: dict) -> None:
     router.dispatch(
         im, _CAPS,
         refusal_text=i18n.t("out_of_scope.change_request", im.locale),
+        # 这句话里点名了别的已启用账号 → 这一轮改问它（不改会话设置）。
+        mention_resolver=im_accounts.resolve_mention,
     )
 
 

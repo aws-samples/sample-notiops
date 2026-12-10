@@ -321,7 +321,7 @@ NotiOps 取的是**该 thread 的父消息**（`conversations.replies`，只取�
 | **Signing Secret** | Basic Information → App Credentials | 32 位十六进制 |
 
 那一页右上角「查看详细配置步骤」把本节 §2.1~§2.5 的内容原样内置了一份。
-保存成功后点 **「测试凭证」**，它会调 `auth.test` 把 workspace 名 / bot 名报回来，
+填好后**不用先保存**，直接点 **「测试凭证」**（用的是表单里现在填的值，测通了再保存），它会调 `auth.test` 把 workspace 名 / bot 名报回来，
 并且把**缺的 Bot Token Scopes 逐条列出来**（从 `X-OAuth-Scopes` 响应头算的）。
 
 > ⚠️ 「测试凭证」**只验 bot token**。Slack **没有任何 API 能验 signing secret** ——
@@ -650,7 +650,7 @@ aws logs tail /aws/lambda/notiops-im-worker-dingtalk  --region <REGION> --since 
 **群里 @机器人 的问答不需要这一项** —— 那条路用的是回调里带的一次性会话地址，
 零额外配置。留空即可。
 
-填好后点管理台的「**测试凭证**」：它先用 AppKey / AppSecret 换一次 access token
+填好后点管理台的「**测试凭证**」（不用先保存，测的是表单里现在填的值）：它先用 AppKey / AppSecret 换一次 access token
 （凭证是否正确的**权威判据**），填了推送地址的话再往那个群真发一条。那一条通过了，只说明推送地址
 和安全设置收下了**这条**测试消息；用的是「自定义关键词」时，它不代表真实报告也能投进去（见上）。
 

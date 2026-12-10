@@ -29,7 +29,9 @@
         "lambda_inspection_scheduler",
         "lambda_inspection_executor",
         "lambda_inspection_reconciler",
-        "lambda_inspection_push"
+        "lambda_inspection_push",
+        "security_digest",
+        "lambda_security_digest"
       ],
       "keepMarkdown": ["inspection/skills"],
       "handlers": [
@@ -39,7 +41,8 @@
         "lambda_inspection_scheduler.handler.handler",
         "lambda_inspection_executor.handler.handler",
         "lambda_inspection_reconciler.handler.handler",
-        "lambda_inspection_push.handler.handler"
+        "lambda_inspection_push.handler.handler",
+        "lambda_security_digest.handler.handler"
       ]
     },
     "devopsCallback": {
@@ -61,8 +64,8 @@
       "handlers": ["phd_event_forwarder.handler.handler"]
     },
     "im": {
-      "_comment": "im-stack.ts 的 imCode(方式 B)与 scripts/build_im_zips.py 的 im-code.zip(方式 A)。包里的杂项(*.md、Dockerfile、点文件…)再按 infra/im-code-exclude.txt 剪 —— 两条路径读同一份。",
-      "packages": ["core", "platforms", "shared", "inspection", "devops_agent_callback"],
+      "_comment": "im-stack.ts 的 imCode(方式 B)与 scripts/build_im_zips.py 的 im-code.zip(方式 A)。包里的杂项(*.md、Dockerfile、点文件…)再按 infra/im-code-exclude.txt 剪 —— 两条路径读同一份。security_digest:IM 里的安全日报命令(#1201-3 是什么 / 忽略),worker 在进程内处理(方式 A 不传 SECURITY_TABLE,命令那条路整个不走)。",
+      "packages": ["core", "platforms", "shared", "inspection", "devops_agent_callback", "security_digest"],
       "handlers": [
         "platforms.feishu.lambda_ingress.handler",
         "platforms.feishu.lambda_worker.handler",

@@ -146,14 +146,24 @@ Conditions:
   EnableOamLink: !And
     - !Not [!Equals [!Ref ObservabilitySinkArn, ""]]
     - !Condition IsPrimaryRegion  # v1 先主 Region；如需多 Region link 去掉本条件逐区下发
+  # 🔴 本栈落在**部署账号自己**身上时（StackSets 委派管理员部署 + Target OU 包含部署账号 / 填了
+  #    根 r-xxxx），不建两条转发：部署账号自己的 callback 规则和 phd-event-to-sns 已经在收这些
+  #    事件，再转一份就是每次调查两张报告卡、每个 Health 事件两条推送，而且不报错
+  #    （2026-11-05 多账号审查 C-8；setup.sh 那边另外把部署账号排除在 OU 下发之外，这里是第二道）。
+  #    只读采集角色照建：它的名字只带系统账号后缀，与部署账号自身的角色不撞。
+  NotSystemAccount: !Not [!Equals [!Ref "AWS::AccountId", !Ref SystemAccountId]]
   EnablePhdForwarding: !And
     - !Not [!Equals [!Ref PhdSnsTopicArn, ""]]
     - !Condition IsPrimaryRegion  # EventBridge→SNS Target 仅支持同 Region，PHD 转发只在主 Region
+    - !Condition NotSystemAccount
   # 转发角色是 IAM(全局)，只在主 Region 建；转发规则每个 Region 都要（跨 Region 事件也要回总线）。
   EnableDevOpsForwardRole: !And
     - !Not [!Equals [!Ref DevOpsEventBusArn, ""]]
     - !Condition IsPrimaryRegion
-  EnableDevOpsForwarding: !Not [!Equals [!Ref DevOpsEventBusArn, ""]]
+    - !Condition NotSystemAccount
+  EnableDevOpsForwarding: !And
+    - !Not [!Equals [!Ref DevOpsEventBusArn, ""]]
+    - !Condition NotSystemAccount
   IsPrimaryRegion: !Equals [!Ref "AWS::Region", !Ref PrimaryRegion]
   HasOrgId: !Not [!Equals [!Ref OrganizationId, ""]]
   # 不用叠 IsPrimaryRegion：这个条件只在 CrossAccountRole（本身已 Condition:
@@ -248,6 +258,20 @@ Resources:
                   - guardduty:GetFindingsStatistics
                   - guardduty:ListFindings
                   - guardduty:GetFindings
+                  # 安全日报（security_digest/）：这个账号是 GuardDuty / Inspector 委派管理员时，
+                  # 从这里读全组织的 findings；不是的话只用来识别「谁是委派管理员」。
+                  # 托管 ReadOnlyAccess 已覆盖这些（v192 实测），按惯例显式列出作兜底。全部只读。
+                  - guardduty:GetAdministratorAccount
+                  - guardduty:DescribeOrganizationConfiguration
+                  - guardduty:ListMembers
+                  - inspector2:GetDelegatedAdminAccount
+                  - inspector2:BatchGetAccountStatus
+                  - inspector2:ListMembers
+                  - inspector2:ListFindings
+                  - inspector2:ListFindingAggregations
+                  - organizations:DescribeOrganization
+                  - organizations:ListAccounts
+                  - organizations:ListDelegatedServicesForAccount
                   - backup:ListBackupJobs
                   - backup:ListBackupVaults
                   - backup:ListProtectedResources
@@ -290,6 +314,9 @@ Resources:
                   - cost-optimization-hub:GetRecommendation
                   - cost-optimization-hub:ListEnrollmentStatuses
                   - cost-optimization-hub:GetPreferences
+                  # FinOps 看板「潜在节省」（BFF potential_savings.mjs 用 ListRecommendationSummaries）。
+                  # 跨 Payer 成员按自己的凭证读自己的 COH（2026-11-05 多账号审查 C-1），缺它就是 AccessDenied。
+                  - cost-optimization-hub:ListRecommendationSummaries
                   - compute-optimizer:Get*
                   - compute-optimizer:Describe*
                   - budgets:ViewBudget

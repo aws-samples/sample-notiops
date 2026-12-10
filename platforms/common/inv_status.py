@@ -43,10 +43,54 @@ _FAILED_STATUSES = {"FAILED", "TIMED_OUT", "CANCELED", "SKIPPED"}
 MAX_LINES = 8
 
 
+def owner_account(ref_id: str) -> str | None:
+    """这条调查当初派到了哪个账号（我们自己落的路由行里记着）。`""` = 部署账号；`None` = 不知道。
+
+    2026-11-05 多账号审查 B-3：原来一律按**本轮会话账号**去读，而调查可能是在成员账号里
+    起的（点名 / `/account` 切过去之后起的，之后又切回来了）—— 结果是「没有找到调查」，或
+    一张写着「进行中」、没有过程行、落款是部署账号的卡。
+      · task 引用：`task#` 行（`link_im_investigation` 落，带 `account_id`，TTL 与报告投递同长），
+        没有再看在途的 `imtask#` 行；
+      · `exe-` 引用：只有在途的 `imtask#` 行带 execution_id。
+    Web 端起的调查不落这两种行 → `None`，调用方照旧按会话账号读。
+    停用了的成员账号不认（Web 上停用必须立刻生效，与 `im_accounts` 同一个不变量）。
+    """
+    ref = (ref_id or "").strip().strip("`")
+    if not ref:
+        return None
+    try:
+        row = None
+        if ref.lower().startswith("exe-"):
+            row = next((r for r in ddb_state.list_im_tasks(limit=50)
+                        if str(r.get("execution_id") or "") == ref), None)
+        else:
+            row = ddb_state.get_by_task(ref)
+            if not row or "account_id" not in row:
+                row = ddb_state.find_im_task_by_task_id(ref)
+        if not row or "account_id" not in row:
+            return None
+        acct = str(row.get("account_id") or "").strip()
+        if not acct:
+            return ""
+        from core import im_accounts
+        if acct == im_accounts.deploy_account_id():
+            return ""
+        return acct if acct in im_accounts.selectable_ids() else None
+    except Exception as e:                        # noqa: BLE001 — 查不到就按会话账号读
+        logger.warning("inv_status.owner_account lookup failed: %s", type(e).__name__)
+        return None
+
+
 def describe(ref_id: str, *, account_id: str = "", locale: str = "zh") -> dict:
-    """查一条调查的当前状态。返回 `core.devops_agent.describe_investigation` 的原样结果。"""
+    """查一条调查的当前状态。返回 `core.devops_agent.describe_investigation` 的原样结果。
+
+    账号：调查**实际所在**的账号（`owner_account`）优先 —— 那是事实；查不到才用传进来的
+    `account_id`（本轮会话账号，或这句话里点名的账号）。
+    """
+    owner = owner_account(ref_id)
+    acct = owner if owner is not None else (account_id or "")
     return devops_agent.describe_investigation(
-        ref_id, account_id=account_id or None, locale=locale,
+        ref_id, account_id=acct or None, locale=locale,
         max_lines=MAX_LINES)
 
 

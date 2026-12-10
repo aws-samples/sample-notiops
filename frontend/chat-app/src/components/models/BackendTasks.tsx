@@ -11,7 +11,7 @@ import { isGateway } from "../modelSources";
 import { InfoTip, Select, Tag } from "./ui";
 import { taskEffective, type Defaults } from "./logic";
 
-const BACKEND_TASKS = ["phd_translate", "devops_report_summarize"] as const;
+const BACKEND_TASKS = ["phd_translate", "devops_report_summarize", "security_digest_summarize"] as const;
 
 export default function BackendTasks({ tasks, setTask, taskRows, models, defaults, active, saved, locked }: {
   tasks: Record<string, string>; setTask: (task: string, alias: string) => void; taskRows: BackendTaskRow[];

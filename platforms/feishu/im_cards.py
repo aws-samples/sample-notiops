@@ -70,7 +70,7 @@ _FINAL_TITLES = {
 
 def usage_footer(locale: str, *, agent: str = "devops", usage=None,
                  account: str = "", deploy: str = "",
-                 employee: str = "") -> str:
+                 employee: str = "", account_mentioned: bool = False) -> str:
     """卡片落款 —— 「这一轮是哪条路、哪个模型、问的哪个账号 / 哪个数字员工」。
 
     ⚠️ 实现整个在 `platforms.common.im_footer` 里，**与 Slack 共用同一份**（不再是
@@ -84,14 +84,15 @@ def usage_footer(locale: str, *, agent: str = "devops", usage=None,
     """
     return im_footer.usage_footer(locale, agent=agent, usage=usage,
                                   account=account, deploy=deploy,
-                                  employee=employee)
+                                  employee=employee,
+                                  account_mentioned=account_mentioned)
 
 
 def answer_card(reply: str, locale: str, *,
                 steps=None, state: str = "final", elapsed: int = 0,
                 report_url: str = "", sources=None,
                 agent: str = "devops", usage=None,
-                account: str = "", deploy: str = "",
+                account: str = "", deploy: str = "", account_mentioned: bool = False,
                 employee: str = "") -> dict:
     """对话问答的答案卡 —— 「思考中」与「答完」**共用**这一张，三个 agent 也共用。
 
@@ -154,7 +155,8 @@ def answer_card(reply: str, locale: str, *,
     elements.append({"tag": "markdown",
                      "content": usage_footer(locale, agent=agent, usage=usage,
                                              account=account, deploy=deploy,
-                                             employee=employee)})
+                                             employee=employee,
+                                             account_mentioned=account_mentioned)})
     actions: list[dict] = []
     if report_url and final:
         actions.append(_url_btn(i18n.t("report.see_full", locale), report_url))

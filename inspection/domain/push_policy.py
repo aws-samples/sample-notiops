@@ -59,6 +59,8 @@ from datetime import date, datetime, time, timedelta
 from enum import Enum
 from typing import Any, Iterable, Mapping, Sequence
 
+from inspection.domain import display as disp
+from inspection.domain.advice import advice_from_item
 from inspection.domain.dto import CapacityRule, Severity, StructuralRule
 from inspection.domain.overview import DEFAULT_TOP_N, SEVERITY_ORDER
 
@@ -98,6 +100,37 @@ MONTHLY_DIGEST_DAY = 1
 
 _MAX_MONTHLY_DAY = 25
 """月度锚点日的上界。见 `MONTHLY_DIGEST_DAY`。"""
+
+CHANGE_CAP = 10
+"""每日推送里「新问题 / 变严重 / 已解决」三段合计最多列几台（2026-11）。
+
+「仍未解决」那一段仍是 `top_n`（5）。改前四类混排后统一截到 5 条，排序是
+「严重度 → 首见日升序」—— 超过 5 条时**最新**的问题最先被挤进「另有 N 条」。
+
+⚠️ 不是无限：新部署过完基线期的第一次推送，所有已确认的发现都「从没推过」，
+   不封顶就是一条几十行的消息。
+"""
+
+RESOLVED_ANNOUNCE_DAYS = 7
+"""解决后多少天内还会通报「已解决」。
+
+🔴 改前只认「今天发生的跃迁」：周六解决的那条，周一 `last_run_date` 已不是今天
+   （已解决的行之后不再写），于是缓解**永远不会通报**。改成「推过、没通报过、
+   最近 7 天内解决的」。⚠️ 上限是为了升级当天不把几个月前解决、当时没通报的
+   旧条目一次全推出来。
+"""
+
+CHANGE_NEW = "new"
+"""这一段生命周期里**第一次**推（新确认 / 解决后又复发）。"""
+CHANGE_WORSE = "worse"
+"""严重度比上次推送时高。"""
+CHANGE_RESOLVED = "resolved"
+"""推过、已解决、还没通报。"""
+CHANGE_ONGOING = "ongoing"
+"""推过、没变化 —— 按退避节奏再提醒一次。"""
+
+_CHANGE_ORDER: tuple[str, ...] = (
+    CHANGE_NEW, CHANGE_WORSE, CHANGE_RESOLVED, CHANGE_ONGOING)
 
 assert 1 <= MONTHLY_DIGEST_DAY <= _MAX_MONTHLY_DAY, (
     f"MONTHLY_DIGEST_DAY={MONTHLY_DIGEST_DAY} 超出 1~{_MAX_MONTHLY_DAY}："
@@ -479,6 +512,22 @@ class FindingView:
     resource_missing_on: str = ""
     """资源已不存在的核实日期（`store.RESOURCE_MISSING_ATTR`）。"""
     prev_severity: str = ""
+    # ── 2026-11 正文改版：每行写实测值 / 阈值 / 首次发现日 / AI 建议 ──
+    service: str = ""
+    value: float | None = None
+    threshold: float | None = None
+    unit: str = ""
+    evidence_as_of: str = ""
+    """实测值是哪天的（`chronic` / `resolving` 保留的是最后一次越线时的数字）。"""
+    resolution_kind: str = ""
+    advice_summary: str = ""
+    advice_action: str = ""
+    advice_downtime: str = ""
+
+    @property
+    def resource_key(self) -> tuple[str, str, str, str]:
+        """同一台资源。一台多个指标越线在正文里只占一行。"""
+        return (self.account_id, self.region, self.service, self.instance_id)
 
     @property
     def is_structural(self) -> bool:
@@ -489,13 +538,34 @@ class FindingView:
         return self.state in _OPEN_STATES
 
 
+def _num(v: Any) -> float | None:
+    """DDB 的 Decimal / 字符串 → float。缺失或坏值 → None（**不补 0**：「没有这个数」
+    与「这个数是 0」是两件事）。"""
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def view_from_item(item: Mapping[str, Any]) -> FindingView:
     """DDB finding 行 → `FindingView`。**从不抛。**"""
     try:
         days = int(item.get("days_active") or 0)
     except (TypeError, ValueError):
         days = 0
+    advice = advice_from_item(item)
     return FindingView(
+        service=str(item.get("service") or ""),
+        value=_num(item.get("value")),
+        threshold=_num(item.get("threshold")),
+        unit=str(item.get("unit") or ""),
+        evidence_as_of=str(item.get("evidence_as_of") or "")[:10],
+        resolution_kind=str(item.get("resolution_kind") or ""),
+        advice_summary=advice.summary,
+        advice_action=advice.action,
+        advice_downtime=advice.downtime,
         finding_id=str(item.get("finding_id") or item.get("SK") or ""),
         account_id=str(item.get("account_id") or ""),
         severity=str(item.get("severity") or Severity.INFO.value).strip().upper(),
@@ -537,6 +607,47 @@ class Decision:
 PUSH_BECAUSE_TRANSITION = "transition"
 PUSH_BECAUSE_BACKOFF = "backoff"
 PUSH_BECAUSE_DIGEST = "digest"
+
+
+def _sev_rank(sev: str) -> int:
+    try:
+        return SEVERITY_ORDER.index(str(sev or "").strip().upper())
+    except ValueError:
+        return len(SEVERITY_ORDER)
+
+
+def _fresh(view: FindingView, today: date) -> bool:
+    """`transition_kind` 是不是今天写的。老行没有 `last_run_date` 时按今天算。"""
+    return not view.last_run_date or view.last_run_date == today.isoformat()
+
+
+def change_of(view: FindingView, state: PushState, today: date) -> str:
+    """这一条**相对上次推送**是什么变化（2026-11）。正文分段与每日推送的判定都用它。
+
+    🔴 判据只用**持久的**字段（推送状态 + 首见日 + 严重度），不依赖 `transition_kind`：
+       后者每轮覆盖一次，推送只在工作日发 —— 周六新确认的，周日那轮就被写成
+       `unchanged`，周一推送里它成了「持续」；周六解决的，周一连提都不提。
+
+    ```
+    resolved   已关闭
+    new        这段生命周期里还没推过（从没推过，或首见日晚于上次推送 = 解决后复发）
+    worse      比上次推送时的严重度高
+    ongoing    其余
+    ```
+
+    ⚠️ 今天发生的跃迁仍然算数（`worsened` 当天即使上次推送时没记严重度也算变严重）。
+    """
+    if not view.is_open:
+        return CHANGE_RESOLVED
+    last = state.last_pushed_date
+    if last is None or (view.first_seen_date and view.first_seen_date > last.isoformat()):
+        return CHANGE_NEW
+    if state.last_pushed_severity and _sev_rank(view.severity) < _sev_rank(
+            state.last_pushed_severity):
+        return CHANGE_WORSE
+    if _fresh(view, today) and view.transition_kind == "worsened":
+        return CHANGE_WORSE
+    return CHANGE_ONGOING
 
 
 def decide(
@@ -605,11 +716,29 @@ def decide(
     if state.last_pushed_date == today:
         return Decision(view, False, PushSkip.ALREADY_PUSHED_TODAY.value)
 
+    # 🔴 **已解决的通报不再只认「今天」**（2026-11）。推送只在工作日发，周六解决的那条
+    #    周一 `last_run_date` 已不是今天（已解决的行之后不再写），改前它**永远不会通报**。
+    #    判据：推过、没通报过、最近 `RESOLVED_ANNOUNCE_DAYS` 天内解决的。
+    if (not view.is_open and view.last_run_date
+            and state.ever_pushed and not state.resolved_announced):
+        try:
+            closed = date.fromisoformat(view.last_run_date)
+        except ValueError:
+            closed = None
+        if closed is not None and closed > state.last_pushed_date \
+                and (today - closed).days <= RESOLVED_ANNOUNCE_DAYS:
+            return Decision(view, True, PUSH_BECAUSE_TRANSITION)
+
+    # 🔴 新问题 / 变严重**马上说**，不等退避（2026-11）。与上面同一个原因：
+    #    周六确认、周日被写成 unchanged 的那条，周一要作为「新问题」出现。
+    if view.is_open and change_of(view, state, today) in (CHANGE_NEW, CHANGE_WORSE):
+        return Decision(view, True, PUSH_BECAUSE_TRANSITION)
+
     # 🔴 **跃迁只在它发生的那一天算「今日变化」**（reviewer A6 / F-03）。
     #    `transition_kind` 是行上的持久字段，冻结的行（region 发现失败、角色失效、
     #    判不了）停在最后一次的值 → 原来每天都按「状态变化」重推，绕过退避。
     #    ⚠️ 老行没有 `last_run_date`（空串）时按原行为走，不让存量行一夜静默。
-    fresh = not view.last_run_date or view.last_run_date == today.isoformat()
+    fresh = _fresh(view, today)
     if fresh and view.transition_kind in _TRANSITION_WORTH_SAYING:
         if view.transition_kind == "resolved":
             if state.resolved_announced:
@@ -640,9 +769,14 @@ class Selection:
 
     picked: tuple[FindingView, ...] = ()
     truncated: int = 0
-    """Top N 之外还有多少条 —— 「查看全部」那句要显示这个数。"""
+    """没列出来的还有多少**台** —— 「另有 N 台」那句要显示这个数。"""
     total: int = 0
+    """该推的一共多少台（一台多个指标越线算一台）。"""
     skipped: tuple[Decision, ...] = field(default_factory=tuple)
+    changes: Mapping[str, str] = field(default_factory=dict)
+    """`finding_id` → `change_of` 的结果。正文按它分段；没给（手工构造）时按行上字段推断。"""
+    was: Mapping[str, str] = field(default_factory=dict)
+    """「变严重」那几条上次推送时的严重度（「紧急（之前是高）」）。"""
 
     @property
     def is_empty(self) -> bool:
@@ -686,6 +820,8 @@ def select_for_target(
     """
     decisions: list[Decision] = []
     kept: list[FindingView] = []
+    changes: dict[str, str] = {}
+    was: dict[str, str] = {}
     for v in views:
         if not target.sees(v.account_id):
             decisions.append(
@@ -695,19 +831,56 @@ def select_for_target(
             decisions.append(
                 Decision(v, False, PushSkip.BELOW_TARGET_FLOOR.value))
             continue
-        d = decide(v, states.get(v.finding_id, PushState()), today=today, kind=kind)
+        st = states.get(v.finding_id, PushState())
+        d = decide(v, st, today=today, kind=kind)
         decisions.append(d)
         if d.push:
             kept.append(v)
+            if kind is PushKind.DAILY:
+                changes[v.finding_id] = change_of(v, st, today)
+                if changes[v.finding_id] == CHANGE_WORSE:
+                    was[v.finding_id] = st.last_pushed_severity or v.prev_severity
 
-    kept.sort(key=_sort_key)
+    # 🔴 **按台截断，不按条**（2026-11）。一台三个指标越线原来占三行、算三条，
+    #    而看板按台数；正文里「另有 N」与看板对不上。
+    #    每日推送：先按变化分段（新问题 → 变严重 → 已解决 → 仍未解决），前三段合计
+    #    `CHANGE_CAP` 台，「仍未解决」`top_n` 台。改前四类混排、统一截到 5 条，
+    #    排序又是首见日升序 —— 最新的问题最先被挤掉。
+    units: dict[tuple[str, tuple[str, str, str, str]], list[FindingView]] = {}
+    for v in kept:
+        units.setdefault((changes.get(v.finding_id, ""), v.resource_key), []).append(v)
+    for members in units.values():
+        members.sort(key=_sort_key)
+
+    def unit_key(item: tuple[tuple[str, Any], list[FindingView]]) -> tuple:
+        (change, _), members = item
+        head = members[0]
+        if change in (CHANGE_NEW, CHANGE_WORSE, CHANGE_RESOLVED):
+            # 变化：严重度 → **最新的在前** → finding_id
+            digits = (head.first_seen_date or "").replace("-", "")
+            newest_first = -int(digits) if digits.isdigit() else 0
+            return (_CHANGE_ORDER.index(change), _sev_rank(head.severity),
+                    newest_first, head.finding_id)
+        # 仍未解决 / 摘要：与看板总览同序（`_sort_key`，元断言钉着）
+        return (len(_CHANGE_ORDER) - 1, *_sort_key(head))
+
+    ordered = sorted(units.items(), key=unit_key)
     n = max(0, top_n)
-    picked = tuple(kept[:n])
+    if kind is PushKind.DAILY:
+        chg = [u for u in ordered if u[0][0] != CHANGE_ONGOING][:CHANGE_CAP]
+        ong = [u for u in ordered if u[0][0] == CHANGE_ONGOING][:n]
+        chosen = chg + ong
+    else:
+        chosen = ordered[:n]
+    picked = tuple(v for _, members in chosen for v in members)
     return Selection(
         picked=picked,
-        truncated=max(0, len(kept) - len(picked)),
-        total=len(kept),
+        truncated=max(0, len(units) - len(chosen)),
+        total=len(units),
         skipped=tuple(d for d in decisions if not d.push),
+        changes={v.finding_id: changes[v.finding_id] for v in picked
+                 if v.finding_id in changes},
+        was={k: s for k, s in was.items() if s and any(v.finding_id == k for v in picked)},
     )
 
 
@@ -804,77 +977,151 @@ def push_window_to_item(cfg: PushWindow) -> dict[str, Any]:
 
 _L: dict[str, dict[str, str]] = {
     "zh": {
-        "daily": "资源巡检 · 今日变化",
+        "daily_today": "资源巡检 · 高负载 · 今日变化",
+        "daily_since": "资源巡检 · 高负载 · {d} {w}以来的变化",
         "weekly": "资源巡检 · 本周仍未关闭",
-        "monthly": "资源巡检 · 结构性风险月度摘要",
-        "account": "账号",
-        "days": "已持续 {n} 天",
-        "no_judgment": "（无根因分析）",
-        "more": "另有 {n} 条 · [查看全部]({url})",
-        "more_plain": "另有 {n} 条，见看板",
+        "monthly": "资源巡检 · 配置检查月度摘要",
+        "account": "账号 {a} · {d} {w}",
+        "g_new": "新问题 · {n} 台",
+        "g_new_hint": "（连续 2 天越线才提醒）",
+        "g_worse": "变严重 · {n} 台",
+        "g_resolved": "已解决 · {n} 台",
+        "g_ongoing": "仍未解决 · {n} 台",
+        "g_ongoing_hint": "（隔几天提醒一次）",
+        "since": "{d} 起",
+        "value_of": "（{d} 的值）",
+        "was": "（之前是{s}）",
+        "more_metrics": "另有 {n} 个指标越线",
+        "back_in_range": "{m} 已回到阈值内",
+        "out_of_scope": "已移出巡检范围",
+        "resource_gone": "资源已不存在",
+        "found_fixed": "{a} 发现，{b} 解决",
+        "advice": "AI 建议：{t}",
+        "downtime": "（需停机）",
         "detail": "详情",
+        "more": "另有 {n} 台没列出 · [查看全部]({url})",
+        "more_plain": "另有 {n} 台没列出，见看板",
+        "open_total": "看板上共 {n} 台未解决 · [按日期查看]({url})",
+        "open_total_plain": "看板上共 {n} 台未解决",
+        "dashboard": "[打开看板]({url})",
         "snooze": "不想再收到这类提醒？[调整巡检范围]({url})",
-        "empty": "本轮没有需要提醒的变化。",
-        "st_resolved": "已缓解",
-        "st_worsened": "恶化",
-        "st_reopened": "复发",
-        "st_confirmed": "新确认",
-        "st_ongoing": "持续",
-        "days_resolved": "持续 {n} 天后缓解",
-        "as_of": "数据截至 {d}",
-        "v_real_degradation": "确有劣化",
-        "v_expected_behaviour": "预期行为",
-        "v_warm_up": "预热期，证据不足",
-        "v_insufficient_evidence": "证据不足",
     },
     "en": {
-        "daily": "Resource Inspection · Changes today",
+        "daily_today": "Resource Inspection · High load · Changes today",
+        "daily_since": "Resource Inspection · High load · Changes since {w} {d}",
         "weekly": "Resource Inspection · Still open this week",
-        "monthly": "Resource Inspection · Structural risk (monthly)",
-        "account": "Account",
-        "days": "active for {n}d",
-        "no_judgment": " (no root-cause analysis)",
-        "more": "{n} more · [see all]({url})",
-        "more_plain": "{n} more, see the dashboard",
+        "monthly": "Resource Inspection · Config checks (monthly)",
+        "account": "Account {a} · {w} {d}",
+        "g_new": "New · {n}",
+        "g_new_hint": " (alerted after 2 days over the threshold)",
+        "g_worse": "Got worse · {n}",
+        "g_resolved": "Resolved · {n}",
+        "g_ongoing": "Still open · {n}",
+        "g_ongoing_hint": " (reminded every few days)",
+        "since": "since {d}",
+        "value_of": " (value of {d})",
+        "was": " (was {s})",
+        "more_metrics": "{n} more metric(s) over",
+        "back_in_range": "{m} back within the threshold",
+        "out_of_scope": "removed from inspection scope",
+        "resource_gone": "resource no longer exists",
+        "found_fixed": "found {a}, resolved {b}",
+        "advice": "AI suggests: {t}",
+        "downtime": " (needs downtime)",
         "detail": "details",
+        "more": "{n} more not listed · [see all]({url})",
+        "more_plain": "{n} more not listed, see the dashboard",
+        "open_total": "{n} open on the dashboard · [browse by date]({url})",
+        "open_total_plain": "{n} open on the dashboard",
+        "dashboard": "[Open the dashboard]({url})",
         "snooze": "Too noisy? [Adjust inspection scope]({url})",
-        "empty": "Nothing worth flagging this run.",
-        "st_resolved": "Resolved",
-        "st_worsened": "Worsened",
-        "st_reopened": "Reopened",
-        "st_confirmed": "Confirmed",
-        "st_ongoing": "Ongoing",
-        "days_resolved": "resolved after {n}d",
-        "as_of": "data as of {d}",
-        "v_real_degradation": "real degradation",
-        "v_expected_behaviour": "expected behaviour",
-        "v_warm_up": "warm-up, too early",
-        "v_insufficient_evidence": "insufficient evidence",
     },
 }
 
 
 def _t(locale: str, key: str, **kw: Any) -> str:
-    table = _L["en"] if str(locale or "zh").lower().startswith("en") else _L["zh"]
+    table = _L["en"] if disp.is_en(locale) else _L["zh"]
     return table[key].format(**kw) if kw else table[key]
 
 
-def _state_label(v: FindingView, today: date, locale: str) -> str:
-    """这一条在这次推送里是什么：已缓解 / 恶化 / 复发 / 新确认 / 持续。"""
+def previous_push_day(today: date, cfg: PushWindow) -> date | None:
+    """今天之前最近一个推送日（标题里「周五以来」的那个周五）。一周内找不到返回 None。"""
+    for back in range(1, 8):
+        d = today - timedelta(days=back)
+        if cfg.matches_day(d):
+            return d
+    return None
+
+
+def _inferred_change(v: FindingView, today: date) -> str:
+    """`Selection.changes` 没给时（手工构造的 selection）按行上字段推断分段。"""
     if not v.is_open:
-        return _t(locale, "st_resolved")
-    fresh = not v.last_run_date or v.last_run_date == today.isoformat()
-    if fresh and v.transition_kind in ("worsened", "reopened", "confirmed"):
-        return _t(locale, f"st_{v.transition_kind}")
-    return _t(locale, "st_ongoing")
+        return CHANGE_RESOLVED
+    if _fresh(v, today) and v.transition_kind == "worsened":
+        return CHANGE_WORSE
+    if _fresh(v, today) and v.transition_kind == "confirmed":
+        return CHANGE_NEW
+    return CHANGE_ONGOING
 
 
-def _verdict_text(verdict: str, locale: str) -> str:
-    """DA verdict 枚举 → 人话（reviewer F-16：原来把 `real_degradation` 直接推进客户群）。
-    认不出的原样返回（同前端 `verdictLabel` 的约定）。"""
-    key = f"v_{(verdict or '').strip()}"
-    table = _L["en"] if str(locale or "zh").lower().startswith("en") else _L["zh"]
-    return table.get(key, verdict)
+def _advice_line(v: FindingView, locale: str) -> str:
+    text = v.advice_action or v.advice_summary
+    if not text:
+        return ""
+    if v.advice_action and v.advice_downtime == "yes":
+        text += _t(locale, "downtime")
+    return _t(locale, "advice", t=text)
+
+
+def _resource_lines(
+    members: Sequence[FindingView], change: str, *, today: date, locale: str,
+    links: Mapping[str, str], was: str = "",
+) -> list[str]:
+    """一台资源 → 一或两行。`members` 已按严重度排好，第一条是主行。"""
+    v = members[0]
+    url = links.get(v.finding_id, "")
+    link = f"[{_t(locale, 'detail')}]({url})" if url else ""
+    where = " · ".join(x for x in (v.instance_id or v.finding_id, v.region) if x)
+
+    if change == CHANGE_RESOLVED:
+        if v.resolution_kind == "out_of_scope":
+            what = _t(locale, "out_of_scope")
+        elif v.resolution_kind == "resource_gone":
+            what = _t(locale, "resource_gone")
+        else:
+            name = (disp.metric_label(v.metric, locale) if v.metric and v.metric != "-"
+                    else disp.rule_label(v.rule, locale))
+            what = _t(locale, "back_in_range", m=name)
+        bits = [where, what]
+        if v.first_seen_date and v.last_run_date:
+            bits.append(_t(locale, "found_fixed", a=disp.md(v.first_seen_date),
+                           b=disp.md(v.last_run_date)))
+        if link:
+            bits.append(link)
+        return [f"- {' · '.join(bits)}"]
+
+    sev = disp.severity_text(v.severity, locale)
+    prev_sev = was or v.prev_severity
+    if change == CHANGE_WORSE and prev_sev:
+        prev = disp.severity_text(prev_sev, locale).split(" ", 1)[-1]
+        sev += _t(locale, "was", s=prev)
+    if v.metric and v.metric != "-":
+        what = disp.measure_text(v.metric, v.value, v.threshold, v.unit, locale)
+        # 🔴 数字不是今天的要说清楚 —— chronic / resolving 保留的是最后一次越线时的值。
+        if v.value is not None and v.evidence_as_of and v.evidence_as_of < today.isoformat():
+            what += _t(locale, "value_of", d=disp.md(v.evidence_as_of))
+    else:
+        what = disp.rule_label(v.rule, locale)
+    bits = [sev, where, what]
+    if v.first_seen_date:
+        bits.append(_t(locale, "since", d=disp.md(v.first_seen_date)))
+    if len(members) > 1:
+        bits.append(_t(locale, "more_metrics", n=len(members) - 1))
+    first = f"- {' · '.join(bits)}"
+    advice = _advice_line(v, locale)
+    if advice:
+        return [first, f"  {advice}" + (f" · {link}" if link else "")]
+    return [first + (f" · {link}" if link else "")]
 
 
 def render_selection(
@@ -889,14 +1136,35 @@ def render_selection(
     snooze_link: str = "",
     caveat: str = "",
     intro: str = "",
+    since: date | None = None,
+    open_total: int | None = None,
 ) -> str:
     """一个账号的推送正文（确定性 markdown）。空 selection → 空串。
 
+    ## 2026-11 改版
+
+    ```
+    ## 资源巡检 · 高负载 · 10/30 周五以来的变化
+    账号 123456789012 · 11/2 周一
+
+    **新问题 · 1 台**（连续 2 天越线才提醒）
+    - 🟠 高 · rds-mars-search-s-1 · us-west-2 · Swap 使用 1.42 GB，阈值 1 GB · 11/1 起
+      AI 建议：buffer pool 设得偏大，调小或升到 xlarge · [详情](…)
+    …
+    看板上共 43 台未解决 · [按日期查看](…)
+    ```
+
+    🔴 改前每行是「持续 **HIGH** · db · SwapUsage · 已持续 9 天 · 预期行为」：没有实测值和
+       阈值、指标是 CloudWatch 原名、严重度是英文、「新确认 / 持续 / 确有劣化 / 预期行为 /
+       无根因分析」全是内部用词。现在每行写**数字 + 首次发现日 + AI 的原话**，不替客户下定义。
+
+    `since`：上一个推送日（`previous_push_day`）。是昨天或没给时标题写「今日变化」。
+    `open_total`：看板高负载页上这个账号还有几台未解决（调用方算），给了才写那一行。
+
     🔴 **链接由调用方算好传进来**（`links` / `all_link` / `snooze_link`）。
     拼 URL 要 `urllib.parse.quote`，而 domain 层禁 `urllib`
-    （`test_domain_layer_has_no_io` 的 `BANNED_MODULES`）——
-    真正的原因不是那条规则本身：base URL 来自环境变量，把它读进判定层会让
-    「推什么」这件事变得不可纯函数测试。拼接在 `adapters/links.py`。
+    （`test_domain_layer_has_no_io` 的 `BANNED_MODULES`）—— base URL 来自环境变量，
+    把它读进判定层会让「推什么」这件事变得不可纯函数测试。拼接在 `adapters/links.py`。
 
     ⚠️ 返回空串而不是「本轮无变化」：发不发那句话是**调用方**的决定 ——
     每日推送里天天来一句「无变化」两周后没人看，而周报里那句是有意义的
@@ -905,47 +1173,63 @@ def render_selection(
     if sel.is_empty:
         return ""
     link_map = links or {}
-    lines = [f"## {_t(locale, kind.value)}"]
+    if kind is PushKind.DAILY:
+        if since is None or since >= today - timedelta(days=1):
+            title = _t(locale, "daily_today")
+        else:
+            title = _t(locale, "daily_since", d=disp.md(since.isoformat()),
+                       w=disp.weekday(since, locale))
+    else:
+        title = _t(locale, kind.value)
+    lines = [f"## {title}"]
     if intro.strip():
         lines += ["", intro.strip()]
     if caveat.strip():
         lines += ["", caveat.strip()]
-    lines += ["", f"{_t(locale, 'account')}: {account_id} · {today.isoformat()}"]
-    lines.append("")
+    lines += ["", _t(locale, "account", a=account_id, d=disp.md(today.isoformat()),
+                     w=disp.weekday(today, locale))]
+
+    # 按（分段, 台）聚合，保持 `sel.picked` 的顺序（select_for_target 已排好）。
+    units: dict[tuple[str, tuple[str, str, str, str]], list[FindingView]] = {}
     for v in sel.picked:
-        # 🔴 **状态标签在最前面**（reviewer F-04）：原来一条「已缓解」通报渲染成
-        #    「**CRITICAL** · db · cpu · 已持续 13 天」，和新告警并排、长得一样 ——
-        #    周一早上客户读到的是一条看起来仍在发生的 CRITICAL。
-        label = _state_label(v, today, locale)
-        sev = (f"{v.prev_severity}→{v.severity}"
-               if v.transition_kind == "worsened" and v.prev_severity else v.severity)
-        bits = [f"{label} **{sev}**" if label else f"**{sev}**",
-                v.instance_id or v.finding_id]
-        if v.region:
-            bits.append(v.region)
-        if v.metric and v.metric != "-":
-            bits.append(v.metric)
-        seg = f"- {' · '.join(bits)}"
-        if v.days_active > 0:
-            seg += " · " + (_t(locale, "days_resolved", n=v.days_active)
-                            if not v.is_open else _t(locale, "days", n=v.days_active))
-        # 冻结的行（摘要里常见）说清数字是哪天的。
-        if v.last_run_date and v.last_run_date < today.isoformat() and v.is_open:
-            seg += f" · {_t(locale, 'as_of', d=v.last_run_date)}"
-        if v.has_judgment and v.verdict:
-            seg += f" · {_verdict_text(v.verdict, locale)}"
-        elif not v.has_judgment:
-            seg += _t(locale, "no_judgment")
-        url = link_map.get(v.finding_id, "")
-        if url:
-            seg += f" · [{_t(locale, 'detail')}]({url})"
-        lines.append(seg)
+        change = (sel.changes.get(v.finding_id) or _inferred_change(v, today)
+                  if kind is PushKind.DAILY else "")
+        units.setdefault((change, v.resource_key), []).append(v)
+
+    if kind is PushKind.DAILY:
+        for change in _CHANGE_ORDER:
+            mine = [(k, m) for k, m in units.items() if k[0] == change]
+            if not mine:
+                continue
+            head = _t(locale, f"g_{change}", n=len(mine))
+            hint = (_t(locale, "g_new_hint") if change == CHANGE_NEW
+                    else _t(locale, "g_ongoing_hint") if change == CHANGE_ONGOING else "")
+            lines += ["", f"**{head}**{hint}"]
+            for (_, _), members in mine:
+                ordered = sorted(members, key=_sort_key)
+                lines += _resource_lines(ordered, change, today=today, locale=locale,
+                                         links=link_map,
+                                         was=sel.was.get(ordered[0].finding_id, ""))
+    else:
+        lines.append("")
+        for (_, _), members in units.items():
+            lines += _resource_lines(sorted(members, key=_sort_key), CHANGE_ONGOING,
+                                     today=today, locale=locale, links=link_map)
+
     if sel.truncated:
         lines.append("- " + (_t(locale, "more", n=sel.truncated, url=all_link)
                              if all_link
                              else _t(locale, "more_plain", n=sel.truncated)))
+    footer: list[str] = []
+    if open_total is not None and kind is PushKind.DAILY:
+        footer.append(_t(locale, "open_total", n=open_total, url=all_link) if all_link
+                      else _t(locale, "open_total_plain", n=open_total))
+    elif all_link and not sel.truncated:
+        footer.append(_t(locale, "dashboard", url=all_link))
     if snooze_link:
-        lines += ["", _t(locale, "snooze", url=snooze_link)]
+        footer.append(_t(locale, "snooze", url=snooze_link))
+    if footer:
+        lines += ["", *footer]
     return "\n".join(lines)
 
 

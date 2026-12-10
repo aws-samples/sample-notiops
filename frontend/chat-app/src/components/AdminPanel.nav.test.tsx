@@ -18,7 +18,7 @@
  * 运行：cd frontend/chat-app && npm test
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, cleanup } from "@testing-library/react";
+import { render, cleanup, waitFor } from "@testing-library/react";
 
 import { STRINGS } from "../i18n";
 import { MULTICLOUD_UI } from "../featureFlags";
@@ -29,6 +29,7 @@ vi.mock("../api/admin", async (importOriginal) => {
 });
 
 import AdminPanel from "./AdminPanel";
+import { fetchAllCapabilities } from "../api/admin";
 
 const zh = (k: string) => STRINGS[k].zh;
 const navLabels = () =>
@@ -50,5 +51,17 @@ describe("Admin 左导航", () => {
                      "modules", "notifications", "models"]) {
       expect(labels, k).toContain(zh(`admin.tab.${k}`));
     }
+  });
+  it("一键部署没有安全表：能力目录标了 unavailable → 「安全服务」不在左导航，其余照旧", async () => {
+    vi.mocked(fetchAllCapabilities).mockResolvedValueOnce([
+      { key: "nav:security:findings", level: "subtab", parent: "nav:security", unavailable: true },
+    ]);
+    render(<AdminPanel />);
+    await waitFor(() => expect(navLabels()).not.toContain(zh("admin.tab.security")));
+    expect(navLabels()).toContain(zh("admin.tab.accounts"));
+  });
+  it("有安全表（目录没标 unavailable）：「安全服务」在左导航", () => {
+    render(<AdminPanel />);
+    expect(navLabels()).toContain(zh("admin.tab.security"));
   });
 });

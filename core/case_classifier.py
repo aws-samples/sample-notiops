@@ -13,13 +13,16 @@ unparseable JSON, code not in catalog) we fall back to the safe defaults
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import logging
 import re
 import threading
+import time
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from core import bot_llm
 
@@ -40,24 +43,73 @@ FALLBACK_CATEGORY = "using-aws"
 FALLBACK_ISSUE_TYPE = "technical"
 
 _catalog_lock = threading.Lock()
-_catalog: list[dict] | None = None
-_catalog_index: dict[str, set[str]] | None = None
+
+# ── 目录按**哪个账号**去拉（2026-11-05，698 现网 + 客户同时报）────────────────────
+# `describe_services` 的内容与账号无关，但 Support API 的**支持计划闸门按调用方账号判**。
+# 以前这里固定用部署账号的 client：部署账号没有 Business/Enterprise、而案例要开到一个有
+# 计划的成员账号时，目录必然读不到 —— 面板上的服务下拉消失、分类器退回
+# general-info / using-aws，而且那次失败被**永久缓存**（这个 Lambda 实例活多久就错多久）。
+#
+# 用上下文变量而不是给每个函数加 `account_id` 参数：读目录的入口有二十多处
+# （`resolve_service` / `popular_services` / `service_categories` / …，层层互调），
+# 改签名等于改掉每一处调用和每一条把 `_load_catalog` 打桩成零参 lambda 的测试。
+# 调用方在**开到哪个账号已经确定**的那一段代码外面套一层 `with catalog_account(acct):`。
+_catalog_account: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "case_catalog_account", default="")
+#: 账号（"" = 部署账号）→ (目录, 索引)。只缓存成功的结果。
+_catalogs: dict[str, tuple[list[dict], dict[str, set[str]]]] = {}
+#: 账号 → 上次失败的时间。60 秒内不重试：一张面板会连着调 `resolve_service` 二十来次，
+#: 不挡的话一次读不到会变成二十次失败的 API 调用；但也**不**永久缓存失败。
+_catalog_fail_at: dict[str, float] = {}
+_CATALOG_FAIL_TTL_SEC = 60.0
+
+
+@contextlib.contextmanager
+def catalog_account(account_id: str | None):
+    """在这一段里，服务目录用 `account_id`（空 = 部署账号）的凭证去拉。"""
+    token = _catalog_account.set(str(account_id or "").strip())
+    try:
+        yield
+    finally:
+        _catalog_account.reset(token)
+
+
+def _support_for(account_id: str):
+    """目标账号的 Support client；拿不到跨账号凭证 → `None`（**不**回落部署账号）。"""
+    if not account_id:
+        return _support
+    from core import aws_session
+    if aws_session.is_local(account_id):
+        return _support
+    sess = aws_session.get_session(account_id)
+    if sess is None:
+        return None
+    return sess.client("support", region_name="us-east-1")
 
 
 def _load_catalog() -> tuple[list[dict], dict[str, set[str]]]:
-    """Load (and cache) the full Support service catalog."""
-    global _catalog, _catalog_index
+    """Load (and cache) the full Support service catalog for the current
+    `catalog_account(...)` (deployment account by default)."""
+    acct = _catalog_account.get()
     with _catalog_lock:
-        if _catalog is not None and _catalog_index is not None:
-            return _catalog, _catalog_index
+        hit = _catalogs.get(acct)
+        if hit is not None:
+            return hit
+        failed = _catalog_fail_at.get(acct)
+        if failed is not None and time.monotonic() - failed < _CATALOG_FAIL_TTL_SEC:
+            return [], {}
         try:
-            resp = _support.describe_services(language="en")
+            cli = _support_for(acct)
+            if cli is None:
+                logger.warning("describe_services skipped: no credentials for target account")
+                _catalog_fail_at[acct] = time.monotonic()
+                return [], {}
+            resp = cli.describe_services(language="en")
             services = resp.get("services", [])
-        except ClientError as e:
-            logger.error("describe_services failed: %s", e)
-            _catalog = []
-            _catalog_index = {}
-            return _catalog, _catalog_index
+        except (ClientError, BotoCoreError) as e:
+            logger.error("describe_services failed: %s", type(e).__name__)
+            _catalog_fail_at[acct] = time.monotonic()
+            return [], {}
 
         index: dict[str, set[str]] = {}
         compact: list[dict] = []
@@ -68,10 +120,10 @@ def _load_catalog() -> tuple[list[dict], dict[str, set[str]]]:
                             "categories": cats})
             index[s["code"]] = {c["code"] for c in cats}
 
-        _catalog = compact
-        _catalog_index = index
+        _catalogs[acct] = (compact, index)
+        _catalog_fail_at.pop(acct, None)
         logger.info("Loaded AWS Support catalog: %d services", len(compact))
-        return _catalog, _catalog_index
+        return compact, index
 
 
 # Category code substrings to prefer when we need to soft-repair a

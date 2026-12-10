@@ -94,7 +94,7 @@ export default function ChatObjectPicker({ devopsChat, starops, onPick, accountI
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [soNa, starops]);
 
-  const naHint = na === "account_not_onboarded_to_devops_agent"
+  const naHint = (na === "account_not_onboarded_to_devops_agent" || na === "account_disabled")
     ? t("composer.devops.na.account") : t("composer.devops.na.self");
   /** STAROps 置灰原因 → 一句"缺哪一项、去哪儿填"。
    *

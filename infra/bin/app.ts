@@ -94,6 +94,9 @@ if (enabledPlatforms !== "none") {
     // 所以 IM 与 web 必然指向同一个 space。不传的后果不是报错，是让 IM 侧退回
     // 「按名字 ListAgentSpaces 碰运气」，账号里多一个 space 就全线判成未接入。
     devopsAgentSpaceId: main.agentSpaceId,
+    // 安全日报命令（`@NotiOps #1201-3 是什么` / `忽略 …`）读写的表。按名字引用，同上面几张表，
+    // 不新增 Export；表在 main 里建，所以靠下面这条依赖保证先有表。
+    securityTableName: "notiops-security",
   });
   imStack.addStackDependency(main);
 }

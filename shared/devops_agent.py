@@ -316,6 +316,7 @@ def create_investigation(
     target_account_id: str | None = None,
     component: str | None = None,
     incident_id: str | None = None,
+    client_token: str | None = None,
 ) -> dict:
     """创建 DevOps Agent 调查任务（跨账户）。
 
@@ -334,6 +335,8 @@ def create_investigation(
                      用作路由键(查 DDB incident# row 拿 chat 上下文 + 渲染
                      "升级 Support" 等按钮)。Lambda4 等定时触发场景留 None,
                      report-handler 会兜底用 task-<task_id>。
+        client_token: 幂等键，原样作为 CreateBacklogTask 的 `clientToken`（同一个键重复调用
+                      只建一个任务）。None 时不传，其余调用方行为不变。安全日报深挖用它。
 
     Returns:
         成功: {"success": True, "task_id": str, "execution_id": str}
@@ -401,14 +404,18 @@ def create_investigation(
         logger.error("创建 devops-agent client 失败: %s", e)
         return {"success": False, "error": str(e)}
 
+    task_kwargs: dict = {
+        "agentSpaceId": mapping["agent_space_id"],
+        "taskType": "INVESTIGATION",
+        "title": title,
+        "priority": priority,
+        "description": prefixed_description,
+    }
+    if client_token:
+        task_kwargs["clientToken"] = client_token
+
     try:
-        response = client.create_backlog_task(
-            agentSpaceId=mapping["agent_space_id"],
-            taskType="INVESTIGATION",
-            title=title,
-            priority=priority,
-            description=prefixed_description,
-        )
+        response = client.create_backlog_task(**task_kwargs)
         task = response["task"]
         task_id = task["taskId"]
         execution_id = task["executionId"]

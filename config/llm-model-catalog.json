@@ -414,6 +414,7 @@
   ],
   "backend_tasks": {
     "phd_translate": null,
-    "devops_report_summarize": null
+    "devops_report_summarize": null,
+    "security_digest_summarize": null
   }
 }

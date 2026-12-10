@@ -174,7 +174,7 @@ export default function Composer({ model, onModelChange, onSend, busy, showSugge
     if (devopsChat) onToggleDevopsChat?.();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deepNa, devopsAgent, devopsAgentDirect, devopsChat]);
-  const deepNaHint = deepNa === "account_not_onboarded_to_devops_agent"
+  const deepNaHint = (deepNa === "account_not_onboarded_to_devops_agent" || deepNa === "account_disabled")
     ? t("composer.devops.na.account") : t("composer.devops.na.self");
 
   // 本轮这个 skill 会不会被交给客户自己的 DevOps Agent 执行 —— 三条路径都算（见芯片处注释）。

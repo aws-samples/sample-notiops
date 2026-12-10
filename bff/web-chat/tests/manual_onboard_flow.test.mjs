@@ -91,7 +91,7 @@ function ok(name, cond) {
  *      （grep 里刻意**不**写条数 —— 条数只在这个文件里有一处，
  *        否则加一条断言要改两个文件。）
  */
-const EXPECTED_TOTAL = 107;
+const EXPECTED_TOTAL = 109;
 
 /** 剥掉行注释，专给「不该出现某个字符串」这类**否定式**断言用。
  *
@@ -197,8 +197,9 @@ for (const fn of ["generateLaunchStackUrl", "generateCollectionStackUrl",
   const body = fn.slice(0, fn.indexOf("\n}\n") + 1);
   ok("offboardAccount 里的 stackSetName() 被 try 包住（不抛穿）",
     /try \{ ss = stackSetName\(\); \} catch/.test(body));
+  // `|| manualOnly`：org 模式下手动接入的账号同样不碰 StackSet（审查 C-9，行为测试见 offboard_manual.test.mjs）。
   ok("没有 StackSet 时跳过 DeleteStackInstances 而不是照打",
-    /if \(!ss\) throw/.test(body));
+    /if \(!ss( \|\| manualOnly)?\) throw/.test(body));
   ok("返回值带 stackRetained（告诉 UI 成员账号那个栈没被删）",
     /stackRetained: true/.test(body));
   ok("返回值带要客户自己删的栈名",
@@ -764,8 +765,9 @@ ok("ARN 用 BFF 所在 region 拼（= 系统账号 space 所在 region）",
     !/org_onboard_status/.test(genCode));
   ok("★★★ **部署账号自己**也不预填（同账号自转 → 客户收到两张报告卡）",
     /isSelfAccount/.test(genBody) && /SELF_ACCOUNT|sysAcct/.test(genBody));
+  // `|| !devopsBusPresent()`：一键部署没有 custom bus（审查 C-14）。
   ok("★★ 两种情形合起来决定 devopsBusArn，不是只判一种",
-    /\(wentThroughOneClick \|\| isSelfAccount\)/.test(genCode));
+    /\(wentThroughOneClick \|\| isSelfAccount( \|\| !devopsBusPresent\(\))?\)/.test(genCode));
   ok("★ 回传两个标志，让前端能解释「为什么这个参数是空的」",
     /eventForwardingFromOneClick/.test(genBody) && /isDeployAccount/.test(genBody));
 }
@@ -955,6 +957,22 @@ ok("ARN 用 BFF 所在 region 拼（= 系统账号 space 所在 region）",
       && r.launchStackUrl.includes("param_DevOpsEventBusArn=arn"));
     ok("★★ 且没被判成「走过一键接入」",
       r.eventForwardingFromOneClick === false);
+
+    // ③ 一键部署（方式 A）没有 custom bus（2026-11-05 多账号审查 C-14）→ 不预填一个不存在的总线
+    process.env.DEVOPS_EVENT_BUS_PRESENT = "false";
+    try {
+      const r3 = await mod.generateLaunchStackUrl("444455556666");
+      ok("★★ 一键部署：总线 ARN 留空（原来预填一个不存在的总线，成员报告卡静默发不到 IM）",
+        r3.devopsEventBusArn === "" && r3.devopsEventBusPresent === false
+        && r3.launchStackUrl.includes("param_DevOpsEventBusArn=&")
+          === false && /param_DevOpsEventBusArn=$/.test(r3.launchStackUrl));
+      // generateCollectionStackUrl 要读模板文件（测试环境没有）→ 按函数切源码核对。
+      const cfn = src.slice(src.indexOf("export async function generateCollectionStackUrl"));
+      ok("★★ 一键部署：采集模板链接同样不预填总线",
+        /const busArn = devopsBusPresent\(\)\s*\?/.test(cfn.slice(0, cfn.indexOf("\n}\n"))));
+    } finally {
+      delete process.env.DEVOPS_EVENT_BUS_PRESENT;
+    }
   } finally {
     lib.DynamoDBDocumentClient.prototype.send = origDdb;
     s3lib.S3Client.prototype.send = origS3;

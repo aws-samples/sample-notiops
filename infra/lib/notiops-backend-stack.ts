@@ -2029,6 +2029,169 @@ def handler(event, context):
     });
 
     // ═══════════════════════════════════════════════════════════════════
+    // 安全日报（GuardDuty + Inspector 高危 findings，design 见 security_digest/）
+    // ═══════════════════════════════════════════════════════════════════
+    //
+    // 一期（M1）：从委派管理员账号拉取 → 规范化 → 合并 → 快照，供 Web 列表用。
+    // M2 的日报（routines 两阶段 + IM 投递）在同一个函数上加 action。
+    //
+    // 🔴 **运行时对安全服务只读**：下面这条角色只有 GuardDuty / Inspector /
+    //    Organizations 的 List / Get / Describe，没有 Archive / Update / Create*。
+    //    唯一写入的是 NotiOps 自己的 notiops-security 表。
+    //
+    // ⚠️ 单独一个角色，不复用 lambdaRole：后者给了 SNS、Support、CE、全函数 invoke 等
+    //    十几类权限，这个函数一样都用不上；并且它只该 assume 「跨账号只读角色」
+    //    （notiops-cross-account-role-*），不该 assume DevOps Agent 的 trigger 角色。
+
+    // 表：单表多前缀，键见 security_digest/adapters/keys.py。RETAIN + PITR：
+    // M3 的忽略清单和审计记录也在这张表里，删表重建会让已忽略的 finding 全部重新冒出来。
+    const securityTable = new dynamodb.Table(this, "SecurityTable", {
+      tableName: "notiops-security",
+      partitionKey: { name: "PK", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "SK", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      timeToLiveAttribute: "ttl",
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+    });
+
+    const securityDigestRole = new iam.Role(this, "SecurityDigestRole", {
+      roleName: "notiops-security-digest-role",
+      assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
+      managedPolicies: [
+        iam.ManagedPolicy.fromAwsManagedPolicyName("service-role/AWSLambdaBasicExecutionRole"),
+      ],
+    });
+    // 进委派管理员账号：只到成员账号的**只读**跨账号角色（两代名字互为别名，见
+    // shared/account_scope.py::sibling_role_arn）。凭证一律经 core/aws_session（只信注册表 role_arn）。
+    // ⚠ 不放无后缀的 `notiops-idle-detection-role`：那是部署账号自己的角色（只信任 lambdaRole），
+    //    而委派管理员是部署账号时这个函数直接用自己的凭证（security_digest/adapters/session.py）。
+    //    放进来既用不上，又会被 setup.sh 的 IAM 一致性检查（检查 1）拦下。
+    securityDigestRole.addToPolicy(new iam.PolicyStatement({
+      sid: "AssumeMemberReadOnlyRole",
+      actions: ["sts:AssumeRole"],
+      resources: [
+        "arn:aws:iam::*:role/notiops-cross-account-role-*",
+        "arn:aws:iam::*:role/notiops-idle-detection-role-*",
+      ],
+    }));
+    // 委派管理员就是部署账号时，用这个角色自己读。这些 API 都不支持资源级限定（只能 *），全部只读。
+    securityDigestRole.addToPolicy(new iam.PolicyStatement({
+      sid: "SecurityFindingsReadOnly",
+      actions: [
+        "guardduty:ListDetectors",
+        "guardduty:GetAdministratorAccount",
+        "guardduty:DescribeOrganizationConfiguration",
+        "guardduty:ListMembers",
+        "guardduty:ListFindings",
+        "guardduty:GetFindings",
+        "guardduty:GetFindingsStatistics",
+        "inspector2:GetDelegatedAdminAccount",
+        "inspector2:BatchGetAccountStatus",
+        "inspector2:ListMembers",
+        "inspector2:ListFindings",
+        "organizations:DescribeOrganization",
+        "organizations:ListAccounts",
+        "organizations:ListDelegatedServicesForAccount",
+        "ec2:DescribeRegions",
+      ],
+      resources: ["*"],
+    }));
+    securityTable.grantReadWriteData(securityDigestRole);
+    // 日报消息登记成 IM 机器人话题（话题里回复不用再 @）：只写 `botthread#` 行，
+    // 经 core/ddb_state.mark_bot_thread。只给 PutItem。
+    conversationsTable.grant(securityDigestRole, "dynamodb:PutItem");
+    // 注册表（account#<id>）只读：判断「已接入」、取账号名称、取 role_arn；
+    // 以及 appconfig#security_digest（Admin「后端任务模型」投影的总结模型）和 llmcfg（第一来源）。
+    configTable.grantReadData(securityDigestRole);
+
+    // M2 日报：模型总结（与 PHD 翻译同一套权限：Converse / API Key / 网关）+ IM 投递凭证（只读）。
+    // ⚠️ IM secret 只给 grantRead，不给 grantWrite：lambdaRole 上那条 write 是飞书 token 缓存用的，
+    //    这个函数每次现取 token，不需要写。
+    securityDigestRole.addToPolicy(new iam.PolicyStatement({
+      sid: "SecurityDigestSummaryModel",
+      actions: ["bedrock:InvokeModel"],
+      resources: [
+        "arn:aws:bedrock:*::foundation-model/*",
+        "arn:aws:bedrock:::foundation-model/*",
+        `arn:aws:bedrock:*:${this.account}:inference-profile/*`,
+      ],
+    }));
+    // 「后端任务模型」可以选 GPT 系（kind=bedrock_mantle_responses，shared/llm_provider 走 Mantle
+    // Responses）。IAM 模式下要 CreateInference，资源类型是 project；按本账号收窄，区域不收
+    // （管理员可以把 Mantle 模型指到任一允许区域，理由同 bot-stack.ts 那条长注释）。
+    securityDigestRole.addToPolicy(new iam.PolicyStatement({
+      sid: "SecurityDigestSummaryMantle",
+      actions: ["bedrock-mantle:CreateInference"],
+      resources: [`arn:${this.partition}:bedrock-mantle:*:${this.account}:project/*`],
+    }));
+    bedrockApiKeySecret.grantRead(securityDigestRole);
+    liteLlmConfigSecret.grantRead(securityDigestRole);
+    feishuSecret.grantRead(securityDigestRole);
+    slackBotTokenSecret.grantRead(securityDigestRole);
+    dingtalkSecret.grantRead(securityDigestRole);
+
+    const logGroupSecurityDigest = createLogGroup(
+      "LogGroupSecurityDigest",
+      "notiops-security-digest",
+    );
+    const securityDigestLambda = new lambda.Function(this, "SecurityDigestLambda", {
+      functionName: "notiops-security-digest",
+      runtime: lambda.Runtime.PYTHON_3_14,
+      handler: "lambda_security_digest.handler.handler",
+      code: lambdaCode,
+      logGroup: logGroupSecurityDigest,
+      role: securityDigestRole,
+      // 全组织 × 全部启用区域 × 两个服务，8 个区域并行。测试组织 17 个区域约 20 秒；
+      // 大组织 finding 多时 GetFindings 分批，留足余量。BFF 一律异步 invoke，不受 30 秒限制。
+      timeout: cdk.Duration.minutes(10),
+      memorySize: 1024,
+      layers: [depsLayer],
+      environment: {
+        CONFIG_TABLE: configTable.tableName,
+        SECURITY_TABLE: securityTable.tableName,
+        // 只用于登记机器人话题（见上面 conversationsTable 那条授权）。
+        CONVERSATIONS_TABLE: conversationsTable.tableName,
+        LOCKED_ACCOUNT_ID: lambdaEnv.LOCKED_ACCOUNT_ID,
+        DEPLOY_ACCOUNT_ID: lambdaEnv.DEPLOY_ACCOUNT_ID,
+        // 日报卡片里「在 NotiOps 查看全部」的链接；空 = 不放链接（同巡检推送）。
+        WEB_BASE_URL: inspectionWebBaseUrl,
+        // 模型总结：真值走 DDB appconfig#security_digest（Admin「后端任务模型」），这是兜底。
+        SECURITY_DIGEST_MODEL_ID: "global.moonshotai.kimi-k3",
+        BEDROCK_API_KEY_SECRET_ARN: bedrockApiKeySecret.secretArn,
+        LITELLM_CONFIG_SECRET_ARN: liteLlmConfigSecret.secretName,
+        // IM 凭证，形状与 InspectionPushLambda 一致（飞书 ARN、Slack name、钉钉 ARN —— 见那里的注释）。
+        FEISHU_SECRET_ARN: feishuSecret.secretArn,
+        SLACK_BOT_TOKEN_ARN: slackBotTokenSecret.secretName,
+        DINGTALK_SECRET_ARN: dingtalkSecret.secretArn,
+      },
+      description:
+        "安全日报 — 从委派管理员账号只读拉取 GuardDuty / Inspector 高危 findings 并落快照",
+    });
+
+    // 每小时刷新一次 Web 列表。没配委派管理员、或设置里关了定时刷新时，函数自己早退。
+    new events.Rule(this, "SecurityDigestCollectRule", {
+      ruleName: "notiops-security-digest-collect",
+      description: "安全日报 — 每小时刷新 GuardDuty / Inspector 高危 findings 快照",
+      schedule: events.Schedule.rate(cdk.Duration.hours(1)),
+      targets: [new targets.LambdaFunction(securityDigestLambda)],
+    });
+    // 日报定时发送：每 15 分钟 tick 一次，真正的发送时间 / 时区 / 星期 / 投递目标存在设置里
+    // （「管理 → 安全服务」），与巡检推送同一思路 —— 改发送时间不需要重新部署。
+    // 同一天只发一次由 secledger 账本的条件写保证（EventBridge 至少投递一次）。
+    // ⚠ 用 cron 钉在每小时的 0/15/30/45 分，不用 rate(15 minutes)：rate 的相位取决于规则创建的时刻，
+    //    设置页配 08:30 时实际 08:39 才发（2026-12-02 实测）。配的时间不在整 15 分上时，下一个 tick 才发。
+    // tick 顺带把过期没人处理的飞书汇总卡改成「已过期」（security_digest/im.py::expire_cards）。
+    new events.Rule(this, "SecurityDigestTickRule", {
+      ruleName: "notiops-security-digest-tick",
+      description: "安全日报 — 每 15 分钟（整点 0/15/30/45）检查是否到了设置页配置的发送时间",
+      schedule: events.Schedule.cron({ minute: "0/15" }),
+      targets: [new targets.LambdaFunction(securityDigestLambda, {
+        event: events.RuleTargetInput.fromObject({ action: "tick" }),
+      })],
+    });
+
+    // ═══════════════════════════════════════════════════════════════════
     // 巡检告警（R11c.2 / R11c.3）
     // ═══════════════════════════════════════════════════════════════════
     //

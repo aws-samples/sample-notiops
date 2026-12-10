@@ -96,8 +96,10 @@ def parse_sns_event(sns_record: dict) -> PHDEvent | None:
     if not isinstance(affected_entities, list):
         affected_entities = []
 
-    # affectedAccount 从事件信封 account 字段提取
-    affected_account = eb_event.get("account", "")
+    # affectedAccount：优先 `detail.affectedAccount`，缺省才用事件信封 `account`（2026-11-05 审查 N-2）。
+    # Health organizational view 下管理账号收到的是全组织事件，信封 `account` 是接收方（部署账号），
+    # 只读信封会让 IM 的 PHD 卡把成员账号的事件写成部署账号。成员自己转发的事件两者相同。
+    affected_account = str(detail.get("affectedAccount") or eb_event.get("account", "") or "")
 
     return PHDEvent(
         eventArn=event_arn,

@@ -407,12 +407,45 @@ await t("platform 必须是 dingtalk", async () => {
   assert.equal(r.status, 400);
 });
 
-await t("未配置凭证 → 明确说没配，且不发任何请求", async () => {
+await t("未配置凭证 → 明确说要先填，且不发任何请求", async () => {
   state.secret = { app_key: "", app_secret: "", webhook_url: "" };
   const r = await test();
   assert.equal(r.success, false);
-  assert.match(r.message, /not configured/i);
+  assert.equal(r.code, "missing_credentials");
+  assert.match(r.message, /do not need to be saved/i, "要告诉客户不用先保存");
   assert.equal(fetchState.calls.length, 0, "凭证都没有就不该去调钉钉");
+});
+/* ── 2026-11：测试用表单里现在填的值（不用先保存）── */
+const testForm = (config) => mod.apiTestDingtalkSend({ platform: "dingtalk", config });
+await t("★★★ 还没保存过（secret 不存在）也能测表单里填的凭证", async () => {
+  state.secret = null;
+  const r = await testForm({ app_key: "ding_example_appkey", app_secret: "fresh-secret-1234", push_webhook_url: "" });
+  assert.equal(r.success, true, r.message);
+  const body = JSON.parse(fetchState.calls[0].init.body);
+  assert.deepEqual(body, { appKey: "ding_example_appkey", appSecret: "fresh-secret-1234" });
+  assert.equal(state.updates.length + state.creates.length, 0, "测试不许写 secret");
+});
+await t("没动过的密钥框（回传脱敏串）落回已保存的值 —— 与保存同一套合并规则", async () => {
+  state.secret = FULL();
+  await testForm({ app_key: "ding_example_appkey", app_secret: "****WXYZ", push_webhook_url: "****send" });
+  assert.equal(JSON.parse(fetchState.calls[0].init.body).appSecret, FULL().app_secret);
+  assert.equal(fetchState.calls[1].url, PUSH, "推送地址也落回已保存的");
+});
+await t("表单里新填的值优先于已保存的", async () => {
+  state.secret = FULL();
+  await testForm({ app_key: "ding_other_appkey", app_secret: "brand-new-secret", push_webhook_url: "" });
+  const body = JSON.parse(fetchState.calls[0].init.body);
+  assert.equal(body.appKey, "ding_other_appkey");
+  assert.equal(body.appSecret, "brand-new-secret");
+  assert.equal(fetchState.calls.length, 1, "表单里清空了推送地址 → 不推");
+});
+await t("★★★ 表单里没保存的推送地址同样要过白名单 —— 测试不能变成打任意 URL 的代理", async () => {
+  state.secret = FULL();
+  const r = await testForm({ app_key: "ding_example_appkey", app_secret: "****WXYZ",
+    push_webhook_url: "https://evil.example/robot/send?access_token=x" });
+  assert.equal(r.status, 400);
+  assert.ok(!JSON.stringify(r).includes("evil.example"), "报错不回显填的地址");
+  assert.equal(fetchState.calls.length, 0, "白名单没过就不该发任何请求");
 });
 
 await t("凭证正确 + 没填推送地址 → 如实说「什么都没发」（不许静默降级）", async () => {

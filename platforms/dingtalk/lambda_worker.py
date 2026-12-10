@@ -53,7 +53,7 @@ from core import ddb_state
 from core import i18n
 from core import im_accounts
 from core import locale_resolver
-from platforms.common import lambda_deadline, router
+from platforms.common import lambda_deadline, router, security_hook
 from platforms.common.im_types import ImMessage
 from platforms.dingtalk import case_text, sender
 from platforms.dingtalk.caps import PLATFORM, DingtalkCaps
@@ -230,6 +230,10 @@ def _handle_message(payload: dict) -> None:
 
     # ⚠️ 顺序：bind 必须在任何可能回话的代码之前（`maybe_handle_confirm` 就会回话）。
     _bind_session(payload, im)
+    # 安全日报命令：只在填了 openConversationId 的日报群里、只认固定写法。「确认」只在本群有
+    # 待确认的汇总卡时才归它，否则返回 False，照样交给下面的开案例确认（security_hook.py）。
+    if security_hook.maybe_handle(im, _CAPS, platform=PLATFORM):
+        return
     im = _finalize_locale(im)
 
     before = set(threading.enumerate())
@@ -253,6 +257,8 @@ def _handle_message(payload: dict) -> None:
         router.dispatch(
             im, _CAPS,
             refusal_text=i18n.t("out_of_scope.change_request", im.locale),
+            # 这句话里点名了别的已启用账号 → 这一轮改问它（不改会话设置）。
+            mention_resolver=im_accounts.resolve_mention,
         )
     finally:
         # 进度心跳线程正常由 `AppendProgress.close()` join 掉；这里是最后一道保险

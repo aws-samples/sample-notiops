@@ -658,6 +658,7 @@ export const STRINGS: Dict = {
   "admin.tab.modules": { zh: "模块", en: "Modules" },
   "admin.tab.accounts": { zh: "账户", en: "Accounts" },
   "admin.tab.lifecycle": { zh: "生命周期", en: "Lifecycle" },
+  "admin.tab.security": { zh: "安全服务", en: "Security services" },
   "admin.tab.notifications": { zh: "集成 IM", en: "IM Integration" },
   "admin.tab.models": { zh: "模型", en: "Models" },
   // 「多云」而不是「阿里云」:这一页将来还要装别的云，改名比加一层分组便宜。
@@ -763,7 +764,10 @@ export const STRINGS: Dict = {
   // 管理员按这句话判断「切到 Key 之后哪些行为会变」,写错就是误导,不是小瑕疵。
   "admin.models.key.scopeText": { zh: "排在最前的 Bedrock 来源时，Web 对话（它排第一时）、IM 机器人、后台任务都用它调 Bedrock。模型候选列表也用它列出。", en: "As the highest Bedrock source it is used for every Bedrock call: web chat (when on top), the IM bot and background tasks. The candidate list is fetched with it too." },
   "admin.models.key.scopeTip": { zh: "Key 没有列模型的权限时，候选列表退回部署角色列出并在列表上标注", en: "If the key cannot list models, the candidate list falls back to the deployment role and says so" },
-  "admin.models.key.testNeedKey": { zh: "先保存 Key", en: "Save a key first" },
+  "admin.models.key.testNeedKey": { zh: "先在上面填一把 Key（不用先保存）", en: "Fill in a key above first (no need to save it)" },
+  // 2026-11「先测再存」：框里填了还没保存的 Key 时，「测试默认模型」测的是它。
+  "admin.models.key.testDraftTip": { zh: "用框里还没保存的这把 Key，对默认模型发一次最小请求（真实调用）—— 测通了再保存", en: "Send one minimal request to the default model with the unsaved key in the box (a real call) — save it once this passes" },
+  "admin.models.key.testedUnsaved": { zh: "测的是框里还没保存的 Key —— 测通了再点「保存 Key」", en: "This tested the unsaved key in the box — click Save key once it passes" },
   "admin.models.key.clearNoKey": { zh: "还没有 Key", en: "No key yet" },
   "admin.models.bedrockPicker.title": { zh: "从 Bedrock 目录添加", en: "Add from the Bedrock catalogue" },
   "admin.models.bar.dirty": { zh: "{n} 处未保存的修改", en: "{n} unsaved changes" },
@@ -970,6 +974,7 @@ export const STRINGS: Dict = {
 
   "admin.models.task.phd_translate": { zh: "PHD 事件翻译与摘要", en: "PHD event translation and summary" },
   "admin.models.task.devops_report_summarize": { zh: "调查报告精简", en: "Investigation report summarisation" },
+  "admin.models.task.security_digest_summarize": { zh: "安全日报总结", en: "Security digest summary" },
   "admin.models.followDefault": { zh: "跟随默认模型", en: "Follow the default model" },
   "admin.models.taskPreset": { zh: "后端此刻用的是部署时预置的「{model}」,不是默认模型;在这里选一个模型并保存即可接管。", en: "The backend currently uses \u201c{model}\u201d, preset at deploy time, not the default model; pick a model here and save to take over." },
   "admin.models.outOfSync": { zh: "上次同步到后端失败,请重新保存。", en: "The last sync to the backend failed; save again." },
@@ -1023,7 +1028,14 @@ export const STRINGS: Dict = {
   "admin.notif.guideSub": { zh: "本页保存凭证,飞书控制台改订阅方式与请求地址。两边都做完才通。", en: "Credentials are saved on this page; delivery mode and request URL are set in the Feishu console. It only works once both are done." },
   "admin.notif.test": { zh: "测试", en: "Test" },
   "admin.notif.testing": { zh: "发送中…", en: "Sending…" },
-  "admin.notif.testTip": { zh: "向该群发送一条测试消息(真实发送)", en: "Send a real test message to this chat" },
+  "admin.notif.testTip": { zh: "用上面填的 App ID / App Secret 向该群真实发一条测试消息 —— 不用先保存，测通了再保存", en: "Sends a real test message to this chat with the App ID / App Secret filled in above — no need to save first; save once it works" },
+  // 2026-11：「测试」改成用表单里现在填的值（不用先保存）。见 AdminPanel `imTestText`。
+  "admin.notif.testMissing": { zh: "先把 App ID 和 App Secret 填上再测 —— 不用先保存。", en: "Fill in App ID and App Secret first — they do not need to be saved before testing." },
+  "admin.notif.dt.testMissing": { zh: "先把 AppKey 和 AppSecret 填上再测 —— 不用先保存。", en: "Fill in AppKey and AppSecret first — they do not need to be saved before testing." },
+  "admin.notif.sl.testMissing": { zh: "先把 Bot User OAuth Token 填上再测 —— 不用先保存。", en: "Fill in the Bot User OAuth Token first — it does not need to be saved before testing." },
+  "admin.notif.testSent": { zh: "测试消息已发出：App ID / App Secret 有效，机器人在这个群里。Encrypt Key / Verification Token 要等你在飞书保存「请求地址」时才会被校验。", en: "Test message sent: App ID / App Secret are valid and the bot is in this chat. Encrypt Key / Verification Token are only checked by Feishu when you save the request URL there." },
+  "admin.notif.testBadCreds": { zh: "飞书不认这组 App ID / App Secret：{detail}", en: "Feishu rejected this App ID / App Secret: {detail}" },
+  "admin.notif.testUnsaved": { zh: "表单里的改动还没保存 —— 确认无误后点「保存」。", en: "Your changes are not saved yet — click Save once you are happy with them." },
   "admin.notif.addChat": { zh: "添加群组", en: "Add chat" },
   "admin.notif.save": { zh: "保存", en: "Save" },
   "admin.notif.saving": { zh: "保存中…", en: "Saving…" },
@@ -1065,7 +1077,7 @@ export const STRINGS: Dict = {
   "admin.notif.dt.noChatIds": { zh: "钉钉这里没有「推送群组」列表:群里 @机器人 的回复走钉钉回调里带的一次性会话地址(sessionWebhook),调查报告回贴走服务端 API 投回发起调查的会话,都不需要登记群 id;上面那个自定义机器人地址眼下实际只用作报告投不出去时的兜底(巡检推送本版本配不起来)。", en: "There is no \"target group chats\" list for DingTalk: replies to an @mention use the one-time session webhook carried in DingTalk's own callback, and investigation reports go back to the conversation that started them through the server API, so no chat id needs registering; in practice the custom-robot URL above only serves as the fallback for reports that cannot be delivered that way (inspection push cannot be set up in this release)." },
   "admin.notif.dt.test": { zh: "测试凭证", en: "Test credentials" },
   "admin.notif.dt.testing": { zh: "校验中…", en: "Checking…" },
-  "admin.notif.dt.testTip": { zh: "用 AppKey / AppSecret 换一次 access token(凭证是否正确的权威判据);填了推送地址的话再往那个群发一条", en: "Fetches one access token with the AppKey/AppSecret (the authoritative check); if a push URL is set, also posts one message to that group" },
+  "admin.notif.dt.testTip": { zh: "用 AppKey / AppSecret 换一次 access token(凭证是否正确的权威判据);填了推送地址的话再往那个群发一条（用表单里现在填的值，不用先保存）", en: "Fetches one access token with the AppKey/AppSecret (the authoritative check); if a push URL is set, also posts one message to that group (uses the values in the form; no need to save first)" },
   "admin.notif.dt.steps.title": { zh: "在钉钉开放平台要做的四步", en: "Four steps in the DingTalk console" },
   "admin.notif.dt.steps.s1": { zh: "创建企业内部应用,在「机器人」页开启机器人能力并发布。", en: "Create an internal app, enable the Bot capability on its Robot page, and publish it." },
   "admin.notif.dt.steps.s2": { zh: "「凭证与基础信息」里复制 AppKey / AppSecret,回到上面保存。", en: "Copy the AppKey and AppSecret from Credentials & Basic Info, then save them above." },
@@ -1088,7 +1100,7 @@ export const STRINGS: Dict = {
   "admin.notif.sl.notEmptyWarn": { zh: "⚠️「未配置」不等于「空」:脚本部署里这两个 Secret 由 CDK 创建，值是一串随机字符。所以忘了填不会提示没配，而是表现成「密钥不对」—— bot token 没填则机器人一句话都发不出(invalid_auth)，signing secret 没填则每个请求 401。本页按值的形状判断，显示「未配置」就是真的没填过。", en: "⚠️ \"Not configured\" is not the same as \"empty\": with script deployment CDK creates these two secrets with a random value. So forgetting to fill them in surfaces as \"wrong key\", not \"not configured\" — an unset bot token means the bot says nothing at all (invalid_auth), an unset signing secret means every request gets 401. This page judges by the value's shape, so \"Not configured\" really does mean never filled in." },
   "admin.notif.sl.test": { zh: "测试凭证", en: "Test credentials" },
   "admin.notif.sl.testing": { zh: "校验中…", en: "Checking…" },
-  "admin.notif.sl.testTip": { zh: "用 bot token 调一次 auth.test(凭证是否有效的权威判据)，并把缺的 Bot Token Scopes 逐条报出来。signing secret 没有任何 API 能验 —— 唯一的验证是在 Slack 后台保存 Request URL。", en: "Calls auth.test once with the bot token (the authoritative check) and names every missing bot token scope. No API can verify the signing secret — the only check is saving the Request URL in your Slack app." },
+  "admin.notif.sl.testTip": { zh: "用 bot token 调一次 auth.test(凭证是否有效的权威判据)，并把缺的 Bot Token Scopes 逐条报出来。signing secret 没有任何 API 能验 —— 唯一的验证是在 Slack 后台保存 Request URL。（用表单里现在填的值，不用先保存）", en: "Calls auth.test once with the bot token (the authoritative check) and names every missing bot token scope. No API can verify the signing secret — the only check is saving the Request URL in your Slack app. (uses the values in the form; no need to save first)" },
   "admin.notif.sl.steps.title": { zh: "在 Slack 后台要做的四步", en: "Four steps in the Slack console" },
   "admin.notif.sl.steps.s1": { zh: "api.slack.com/apps → Create New App → From scratch 新建应用。", en: "api.slack.com/apps → Create New App → From scratch." },
   "admin.notif.sl.steps.s2": { zh: "OAuth & Permissions 里加 7 条 Bot Token Scopes，然后 Install to Workspace，复制 xoxb- 开头的 token;Signing Secret 在 Basic Information 里。两个都回到上面保存。", en: "Add the 7 bot token scopes under OAuth & Permissions, click Install to Workspace, copy the xoxb- token; the signing secret is under Basic Information. Save both above." },
@@ -1267,6 +1279,12 @@ export const STRINGS: Dict = {
   "admin.inspxacct.done": { zh: "已完成", en: "done" },
   "admin.inspxacct.missingRequired": { zh: "缺失（巡检会失败）", en: "missing (inspection will fail)" },
   "admin.inspxacct.missingOptional": { zh: "未关联（判读会降级）", en: "not linked (analysis degraded)" },
+  // per-account 巡检 space（2026-11-05 多账号审查 C-5）：判读派进成员**自己的**巡检 space。
+  "admin.inspxacct.ownSpace": { zh: "在它自己的巡检 Space", en: "in its own inspection space" },
+  "admin.inspxacct.noOwnSpace": {
+    zh: "没有巡检 Space（成员栈是旧模板或回填漏了，判读跑不了）",
+    en: "no inspection space (old member stack or missing backfill; analysis cannot run)",
+  },
   // ⚠️ 「查不到」与「没关联」必须分开：前者去查我们的权限，后者去关联。
   "admin.inspxacct.unknown": { zh: "查不到（不等于未关联）", en: "unknown (not the same as unlinked)" },
   "admin.inspxacct.mismatch": {
@@ -1497,14 +1515,15 @@ export const STRINGS: Dict = {
   "admin.accounts.outOfOrg": { zh: "组织外", en: "Outside organization" },
   "admin.accounts.outOfOrgHint": {
     zh: "这个账号不在部署账号所属的 AWS Organizations 里，是通过「跨 Payer 接入」"
-      + "手动加进来的。它照常被巡检采集与判读，但一键接入 / 一键下线走 StackSet，"
-      + "覆盖不到它 —— 那两个按钮对它不显示。要调整它的部署内容，"
-      + "去它自己的 CloudFormation 控制台改那个栈。",
+      + "手动加进来的。它照常被巡检采集与判读，但一键接入走 StackSet，覆盖不到它，"
+      + "所以不显示。「下线」只删 NotiOps 这边的登记，它账号里的栈要去它自己的"
+      + " CloudFormation 控制台删；调整部署内容也在那里改那个栈。",
     en: "This account is not in the deployment account's AWS Organizations; it was "
       + "added manually via cross-payer onboarding. It is collected and analyzed "
-      + "normally, but one-click onboarding/offboarding goes through StackSets and "
-      + "cannot reach it, so those buttons are hidden. To change what is deployed "
-      + "there, edit the stack in that account's own CloudFormation console.",
+      + "normally, but one-click onboarding goes through StackSets and cannot reach it, "
+      + "so it is not shown. \"Offboard\" only removes NotiOps's registration; delete the "
+      + "stack in that account's own CloudFormation console, and change what is deployed "
+      + "there the same way.",
   },
   // 🔴 组织管理账号：只有「从 StackSets 委派管理员账号部署」时这一行才会出现。
   //    CloudFormation **不会**把 stack 部署到管理账号（即使它在被 target 的 OU 里），

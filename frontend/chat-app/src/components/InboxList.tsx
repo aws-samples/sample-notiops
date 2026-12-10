@@ -28,8 +28,9 @@ function InboxEventCard({
   t: (k: string) => string;
   // opts.deep=true 表示这条正文是后端给 DevOps Agent 准备的调查描述（dispatchQuery），
   // 接收方应把新会话的「深度调查（直连）」开关一起打开。见 types.ts:deepDiveTogglesFor。
-  onInvestigate: (query: string, title: string, opts?: { deep?: boolean }) => void;
-  onAsk: (query: string) => void;
+  onInvestigate: (query: string, title: string, opts?: { deep?: boolean; account?: string }) => void;
+  /** `opts.account` = 事件所属账号（2026-11-05 审查 A-2）：宿主据此决定新会话问哪个账号。 */
+  onAsk: (query: string, opts?: { account?: string }) => void;
   /** 定时任务的通知：负责人本人可以直接打开那次运行的会话（会话按人存，别人打不开）。 */
   onOpenConversation?: (id: string) => void;
   currentUsername?: string;
@@ -49,10 +50,12 @@ function InboxEventCard({
           <span className="notif-time">{fmtTime(n.ts, locale)}</span>
         </div>
         <div className="notif-card-title">{n.title}</div>
-        {(n.resource || n.region) && (
+        {(n.resource || n.region || n.account) && (
           <div className="notif-card-meta">
             {n.resource && <span className="notif-res" title={n.resource}>{n.resource}</span>}
             {n.region && <span className="notif-region">{n.region}</span>}
+            {/* 事件属于哪个账号（审查 A-2）：多账号部署里不写出来，点「深入调查」时看不出会查哪个账号。 */}
+            {n.account && <span className="notif-region" title={n.account}>{n.account}</span>}
           </div>
         )}
         {expanded && hasDetail && (
@@ -75,11 +78,11 @@ function InboxEventCard({
             </>
           ) : (
             <button className="notif-act primary"
-                    onClick={() => onInvestigate(n.dispatchQuery || n.title, n.title, { deep: true })}>
+                    onClick={() => onInvestigate(n.dispatchQuery || n.title, n.title, { deep: true, account: n.account || undefined })}>
               <IconInvestigate size={14} /> {t("notif.investigate")}
             </button>
           )}
-          <button className="notif-act" onClick={() => onAsk(`${n.title}\n\n${n.description || ""}`)}>
+          <button className="notif-act" onClick={() => onAsk(`${n.title}\n\n${n.description || ""}`, { account: n.account || undefined })}>
             <IconWhatsNew size={14} /> {t("notif.ask")}
           </button>
           {n.consoleUrl && (
@@ -109,8 +112,9 @@ export default function InboxList({
   sources, onInvestigate, onAsk, markReadOnMount = false, onLoaded, emptyHint, onOpenConversation, currentUsername = "",
 }: {
   sources?: string[];
-  onInvestigate: (query: string, title: string, opts?: { deep?: boolean }) => void;
-  onAsk: (query: string) => void;
+  onInvestigate: (query: string, title: string, opts?: { deep?: boolean; account?: string }) => void;
+  /** `opts.account` = 事件所属账号（2026-11-05 审查 A-2）：宿主据此决定新会话问哪个账号。 */
+  onAsk: (query: string, opts?: { account?: string }) => void;
   markReadOnMount?: boolean;
   onLoaded?: () => void;
   emptyHint?: string;

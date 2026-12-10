@@ -255,12 +255,27 @@ let doFetch = (...a) => fetch(...a);
  */
 export async function apiTestSlackSend(body) {
   if (body?.platform !== "slack") return { error: "platform must be 'slack'", status: 400 };
-  const [token, signing] = await Promise.all([
+  const [oldToken, oldSigning] = await Promise.all([
     readPlainSecret(BOT_TOKEN_SECRET_ID),
     readPlainSecret(SIGNING_SECRET_ID),
   ]);
+  // 🔴 表单里填的优先，没动过的密钥框落回已保存的值（2026-11：原来只读已保存的，必须先保存
+  //    才能测，顺序反了）。`config` 不传 = 老前端，按已保存的测。合并规则与 PUT 一字不差，
+  //    包括「形状不对的旧值不算数」（CDK 随机占位串不能被 `****` 合并回来）。
+  const keepToken = BOT_TOKEN_RE.test(oldToken) ? oldToken : "";
+  const keepSigning = SIGNING_RE.test(oldSigning) ? oldSigning : "";
+  const form = body?.config && typeof body.config === "object" ? body.config : null;
+  const token = form ? mergeIfMasked(String(form.bot_token ?? "").trim(), keepToken) : keepToken;
+  const signing = form
+    ? mergeIfMasked(String(form.signing_secret ?? "").trim(), keepSigning) : keepSigning;
+  if (!token) {
+    return { success: false, code: "missing_credentials",
+      message: "Fill in the Bot User OAuth Token first (it does not need to be saved before testing)." };
+  }
   if (!BOT_TOKEN_RE.test(token)) {
-    return { success: false, message: "Slack bot token is not configured yet (expected an 'xoxb-' token)." };
+    // 报错里**不回显**填的值 —— 它可能是一个有效凭证。
+    return { success: false, code: "bad_format",
+      message: "The bot token should start with 'xoxb-' (OAuth & Permissions page)." };
   }
   const signingNote = SIGNING_RE.test(signing)
     ? " The signing secret is filled in, but no API can verify it — the only check is saving the "

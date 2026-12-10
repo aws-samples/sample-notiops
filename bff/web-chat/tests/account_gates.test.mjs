@@ -74,6 +74,9 @@ const { findPayerAccount } = await import("../devops_agent_accounts.mjs");
 
 await t("⑥ org 模式（LOCKED_ACCOUNT_ID 为空）部署在成员账号里：照样按 DEPLOY_ACCOUNT_ID 拼出 payer 的成本角色", async () => {
   master = "999999999999";
+  // payer 没在注册表里登记 → 约定名（登记了用登记的角色，见 cost_scope.test.mjs）。
+  // 显式清掉：这里的 DDB 桩不看 key，⑤ 留下的那一行会被当成 payer 的行。
+  row = null;
   const p = await findPayerAccount();
   assert.deepEqual(p, {
     accountId: "999999999999",

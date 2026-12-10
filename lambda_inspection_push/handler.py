@@ -196,7 +196,7 @@ def handler(event: Mapping[str, Any], context: Any = None) -> dict[str, Any]:
     for kind in kinds:
         bodies, picked_ids, skips = _bodies_for(
             resolved.targets, per_account, today=today, kind=kind,
-            base_url=base_url,
+            base_url=base_url, window=window,
         )
         stats["picked"] += sum(len(v) for v in picked_ids.values())
         # 🔴 「今天为什么没推这条」的分布必须进 stats。
@@ -320,6 +320,7 @@ def _bodies_for(
     today: Any,
     kind: pp.PushKind,
     base_url: str,
+    window: pp.PushWindow | None = None,
 ) -> tuple[dict[str, str], dict[str, list[tuple[str, str, str]]], dict[str, int]]:
     """逐目标算正文。
 
@@ -342,6 +343,15 @@ def _bodies_for(
     picked: dict[str, list[tuple[str, str, str]]] = {}
     skips: dict[str, int] = {}
     caveat_cache: dict[str, str] = {}
+    # 2026-11：标题写「上一个推送日以来的变化」，周一的那份要把周末也说进去。
+    since = pp.previous_push_day(today, window or pp.PushWindow())
+    # 「看板上共 N 台未解决」—— 与看板高负载页同一口径（按台、开着的、资源还在）。
+    open_total = {
+        acct: len({v.resource_key for v in views
+                   if v.is_open and not v.resource_missing_on
+                   and pp.tab_for_rule(v.rule) == "high-load"})
+        for acct, (views, _) in per_account.items()
+    }
 
     for target in targets:
         sections: list[str] = []
@@ -379,6 +389,9 @@ def _bodies_for(
                                                tab=all_tab),
                 snooze_link=dlinks.scope_link(base_url, account_id),
                 caveat=caveat,
+                since=since,
+                open_total=(open_total.get(account_id)
+                            if kind is pp.PushKind.DAILY else None),
             ))
             chosen += [(account_id, v.finding_id, v.severity) for v in sel.picked]
             # 周一那句只在第一段出现 —— 每段都带会让一条提示重复 N 遍。

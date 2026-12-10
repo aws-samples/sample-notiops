@@ -21,6 +21,8 @@ export interface ImStackProps extends cdk.StackProps {
   devopsAgentSpaceId?: string;
   /** 逗号分隔；默认取 -c enabledPlatforms（BotStack 同一个 context 键）。 */
   enabledPlatforms?: string[];
+  /** 安全日报表名（`notiops-security`）。给了 worker 才认安全日报命令，见 im-core.ts 的同名 prop。 */
+  securityTableName?: string;
 }
 
 /**
@@ -184,6 +186,7 @@ export class ImStack extends cdk.Stack {
       allowedChatIds,
       agentRuntimeArn,
       devopsAgentSpaceId: props.devopsAgentSpaceId,
+      securityTableName: props.securityTableName,
       code: imCode,
       layer: imLayer,
       // 写死物理名：客户文档（docs/IM_WEBHOOK_SETUP.md 的 `aws logs tail` 命令）、

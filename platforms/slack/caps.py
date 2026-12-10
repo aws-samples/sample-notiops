@@ -559,7 +559,7 @@ class SlackCaps(Caps):
         try:
             resp = self._post(msg, blocks_out=im_blocks.answer_blocks(
                 ack, msg.locale, state=state, elapsed=0, agent=agent,
-                account=msg.account_id, deploy=deploy_acct))
+                account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention))
         except Exception as e:                    # noqa: BLE001
             logger.error("caps.chat: ack postMessage failed: %s", type(e).__name__)
             resp = None
@@ -578,7 +578,7 @@ class SlackCaps(Caps):
                     steps=kw["steps"], state=kw["state"], elapsed=kw["elapsed"],
                     report_url=kw["report_url"],
                     agent=agent, sources=extra["sources"], usage=extra["usage"],
-                    account=msg.account_id, deploy=deploy_acct,
+                    account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention,
                     employee=extra["employee"]),
                 update=_update,
             )
@@ -689,6 +689,7 @@ class SlackCaps(Caps):
                                              usage=extra["usage"],
                                              account=msg.account_id,
                                              deploy=deploy_acct,
+                                             account_mentioned=msg.account_from_mention,
                                              employee=extra["employee"])
         try:
             resp = self._post(msg, blocks_out=blocks_out)
@@ -702,5 +703,5 @@ class SlackCaps(Caps):
             # 走模型那条路上那句是假的。
             self.reply_text(msg, body + "\n\n" + im_blocks.usage_footer(
                 msg.locale, agent=agent, usage=extra["usage"],
-                account=msg.account_id, deploy=deploy_acct,
+                account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention,
                 employee=extra["employee"]))

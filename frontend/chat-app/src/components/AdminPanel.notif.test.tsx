@@ -39,9 +39,14 @@ let getResp: {
 };
 const putSpy = vi.fn(async (_cfg: Record<string, string>) => ({ message: "ok" }));
 const putDtSpy = vi.fn(async (_cfg: Record<string, string>) => ({ message: "ok" }));
-const testDtSpy = vi.fn(async () => ({ success: true, message: "token ok" }));
+type TestResult = { success: boolean; message: string; code?: string };
+const testDtSpy = vi.fn<(cfg?: Record<string, string>) => Promise<TestResult>>(
+  async () => ({ success: true, message: "token ok" }));
 const putSlSpy = vi.fn(async (_cfg: Record<string, string>) => ({ message: "ok" }));
-const testSlSpy = vi.fn(async () => ({ success: true, message: "scopes ok" }));
+const testSlSpy = vi.fn<(cfg?: Record<string, string>) => Promise<TestResult>>(
+  async () => ({ success: true, message: "scopes ok" }));
+const testFsSpy = vi.fn<(chatId: string, cfg?: Record<string, string>) => Promise<TestResult>>(
+  async () => ({ success: true, message: "sent", code: "sent" }));
 
 vi.mock("../api/admin", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/admin")>();
@@ -50,11 +55,11 @@ vi.mock("../api/admin", async (importOriginal) => {
     fetchAllCapabilities: vi.fn(async () => []),
     fetchNotificationConfig: vi.fn(async () => getResp),
     putNotificationConfig: (cfg: Record<string, string>) => putSpy(cfg),
-    testNotificationSend: vi.fn(async () => ({ success: true, message: "sent" })),
+    testNotificationSend: (chatId: string, cfg?: Record<string, string>) => testFsSpy(chatId, cfg),
     putDingtalkConfig: (cfg: Record<string, string>) => putDtSpy(cfg),
-    testDingtalkSend: () => testDtSpy(),
+    testDingtalkSend: (cfg?: Record<string, string>) => testDtSpy(cfg),
     putSlackConfig: (cfg: Record<string, string>) => putSlSpy(cfg),
-    testSlackSend: () => testSlSpy(),
+    testSlackSend: (cfg?: Record<string, string>) => testSlSpy(cfg),
   };
 });
 
@@ -684,4 +689,80 @@ describe("三份 IM 抽屉：一键部署的 What to install 是单选", () => {
       });
     }
   }
+});
+
+/**
+ * 「测试」用**表单里现在填的值**，不用先保存（2026-11 客户实测）。
+ *
+ * 🔴 客户原话：「我已经填写了，但是我点测试还是说我没保存……我肯定是要测试通过再保存，
+ *    不然我就把错的或是未经测试的保存了。」原来三个平台的「测试」都只读已保存的 secret。
+ */
+describe("Admin「集成 IM」先测试、再保存", () => {
+  beforeEach(() => {
+    cleanup();
+    testFsSpy.mockClear(); testDtSpy.mockClear(); testSlSpy.mockClear();
+    putSpy.mockClear(); putDtSpy.mockClear(); putSlSpy.mockClear();
+    getResp = {
+      feishu: { app_id: "", app_secret: "", verification_token: "", encrypt_key: "", notify_chat_ids: "" },
+      dingtalk: { app_key: "dingabcd1234", app_secret: "****6789", push_webhook_url: "", webhook_url: "" },
+      slack: { bot_token: "****wxyz", signing_secret: "****cdef", webhook_url: "" },
+    };
+  });
+  const btnByText = (txt: string) => Array.from(document.querySelectorAll("button"))
+    .find((b) => b.textContent === txt)!;
+
+  it("★★★ 飞书：没保存过，填完 App ID / App Secret / 群 ID 直接测 —— 用的是框里的值，不调保存", async () => {
+    await openImTab();
+    fireEvent.change(document.querySelector('input[placeholder="cli_xxxx"]')!, { target: { value: " cli_newapp1 " } });
+    fireEvent.change(secretInputs()[0], { target: { value: "new-secret-0001 " } });
+    fireEvent.change(document.querySelector('input[placeholder="oc_xxxx"]')!, { target: { value: "oc_room9" } });
+    fireEvent.click(btnByText(zh("admin.notif.test")));
+    await waitFor(() => expect(testFsSpy).toHaveBeenCalled());
+    expect(testFsSpy.mock.calls[0]).toEqual(["oc_room9", { app_id: "cli_newapp1", app_secret: "new-secret-0001" }]);
+    expect(putSpy).not.toHaveBeenCalled();
+    // 测通了但还没保存 → 要提醒一句，否则客户以为「测试通过 = 已生效」
+    await waitFor(() => expect(document.body.textContent).toContain(zh("admin.notif.testUnsaved")));
+    expect(document.body.textContent).toContain(zh("admin.notif.testSent"));
+  });
+  it("飞书：没动过的 App Secret 回传脱敏串（后端落回已保存的值，与保存同一套规则）", async () => {
+    getResp.feishu = { app_id: "cli_a1b2c3d4", app_secret: "****WXYZ", verification_token: "",
+      encrypt_key: "", notify_chat_ids: "oc_room1" };
+    await openImTab();
+    fireEvent.click(btnByText(zh("admin.notif.test")));
+    await waitFor(() => expect(testFsSpy).toHaveBeenCalled());
+    expect(testFsSpy.mock.calls[0][1]).toEqual({ app_id: "cli_a1b2c3d4", app_secret: "****WXYZ" });
+    // 什么都没改 → 不提醒「还没保存」
+    await waitFor(() => expect(document.body.textContent).toContain(zh("admin.notif.testSent")));
+    expect(document.body.textContent).not.toContain(zh("admin.notif.testUnsaved"));
+  });
+  it("飞书：后端说没填 → 中文说「先填，不用先保存」，不再是英文的 not configured yet", async () => {
+    testFsSpy.mockResolvedValueOnce({ success: false, code: "missing_credentials",
+      message: "Fill in App ID and App Secret first (they do not need to be saved before testing)." });
+    await openImTab();
+    fireEvent.change(document.querySelector('input[placeholder="oc_xxxx"]')!, { target: { value: "oc_room9" } });
+    fireEvent.click(btnByText(zh("admin.notif.test")));
+    await waitFor(() => expect(document.body.textContent).toContain(zh("admin.notif.testMissing")));
+    expect(document.body.textContent).not.toMatch(/not configured yet/);
+  });
+  it("★★★ 钉钉：改了 AppSecret 直接测 —— 用框里的新值，不调保存", async () => {
+    await openDtTab();
+    fireEvent.change(dtSecretInputs()[0], { target: { value: "brand-new-dt-secret " } });
+    fireEvent.click(btnByText(zh("admin.notif.dt.test")));
+    await waitFor(() => expect(testDtSpy).toHaveBeenCalled());
+    expect(testDtSpy.mock.calls[0][0]).toEqual({
+      app_key: "dingabcd1234", app_secret: "brand-new-dt-secret", push_webhook_url: "",
+    });
+    expect(putDtSpy).not.toHaveBeenCalled();
+    await waitFor(() => expect(document.body.textContent).toContain(zh("admin.notif.testUnsaved")));
+  });
+  it("★★★ Slack：改了 bot token 直接测 —— 用框里的新值，不调保存", async () => {
+    await openSlTab();
+    fireEvent.change(slSecretInputs()[0], { target: { value: "xoxb-xxxxxxxxxxxxxxxxxxxxxx " } });
+    fireEvent.click(btnByText(zh("admin.notif.sl.test")));
+    await waitFor(() => expect(testSlSpy).toHaveBeenCalled());
+    expect(testSlSpy.mock.calls[0][0]).toEqual({
+      bot_token: "xoxb-xxxxxxxxxxxxxxxxxxxxxx", signing_secret: "****cdef",
+    });
+    expect(putSlSpy).not.toHaveBeenCalled();
+  });
 });

@@ -147,8 +147,16 @@ deactivate
 #   实测把前两处改成 lazy `__getattr__` 只从 9128 降到 6012 个模块（仍 >10s），真要压下去
 #   得改 `dispatcher_handler.py` —— 那是安全关键路径（见 lambda_ingress.py 文件头
 #   「硬约束 A」）。预编译不动 SDK 一行源码就拿到 3.3 倍，性价比不在一个量级。
+#
+# 为什么必须带 `-f`（2026-11-03 698 现网实测，此前一直没生效）：
+#   上面的 `pip install -t` 默认就会顺手把每个 .py 编成 **timestamp 模式**的 .pyc。
+#   compileall 不带 -f 时只看「已有 .pyc 头里的 mtime/size 跟源码对不对得上」——
+#   刚装完当然对得上，于是 10967 个文件**一个都没重编**，--invalidation-mode 形同虚设。
+#   层里照样有 10967 个 .pyc（下面的数量断言照样通过），但 flags 全是 0；打包把 mtime
+#   钉成 1980-01-01 后在 Lambda 上全部判过期，ingress 冷启动 Init 10000ms → timeout。
+#   所以 -f 强制重编，下面再逐个断言 flags。
 echo "[im-layer] 预编译字节码（python $PY_MV, unchecked-hash）"
-.venv/bin/python -m compileall -q -j 4 --invalidation-mode unchecked-hash "$DEST"
+.venv/bin/python -m compileall -f -q -j 4 --invalidation-mode unchecked-hash "$DEST"
 
 # 编译必须**全覆盖**：漏一个包就等于那个包每次冷启动还在编译，而且没人看得出来。
 # 所以这里断言 .pyc 数 == .py 数（不是 ">0"）。
@@ -159,7 +167,29 @@ if [ "$PYC_COUNT" -lt "$PY_COUNT" ]; then
   echo "           少编的那部分会在每次冷启动重新编译（Init > 10s → INIT timeout）。" >&2
   exit 1
 fi
-echo "[im-layer] ✓ 预编译 $PYC_COUNT/$PY_COUNT"
+
+# 光数个数骗得过去（见上面「为什么必须带 -f」）：还要看每个 .pyc 头里的 flags。
+# PEP 552：bit0 = 按 hash 判失效，bit1 = 要校验源码。unchecked-hash 恰好是 1；
+# 0 是 timestamp 模式（打包后必然判过期），3 是 checked-hash（每次 import 都读源码算 hash）。
+NOT_UNCHECKED=$(.venv/bin/python - "$DEST" <<'PY'
+import os, sys
+bad = 0
+for root, _dirs, files in os.walk(sys.argv[1]):
+    for name in files:
+        if name.endswith(".pyc"):
+            with open(os.path.join(root, name), "rb") as fh:
+                head = fh.read(8)
+            if len(head) < 8 or int.from_bytes(head[4:8], "little") != 1:
+                bad += 1
+print(bad)
+PY
+)
+if [ "$NOT_UNCHECKED" != "0" ]; then
+  echo "[im-layer] ❌ $NOT_UNCHECKED 个 .pyc 不是 unchecked-hash（flags != 1）。" >&2
+  echo "           打包会把 mtime 钉成 1980-01-01，这些 .pyc 在 Lambda 上全被判过期 → 冷启动重编 → INIT timeout。" >&2
+  exit 1
+fi
+echo "[im-layer] ✓ 预编译 ${PYC_COUNT}/${PY_COUNT}（全部 unchecked-hash）"
 
 # 校验：装出来的必须是 Linux 二进制。pydantic/cryptography 之类带 .so 的包如果装成了
 # macOS 版本，这里能提前抓住（比在 Lambda 上看 ImportError 便宜得多）。

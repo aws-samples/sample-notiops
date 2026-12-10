@@ -1575,6 +1575,7 @@
             "COST_ANALYZER_FUNCTION": "notiops-cost-analyzer",
             "DEPLOY_ACCOUNT_ID": "444455556666",
             "DEVOPS_AGENT_SPACE_ID": "fixture-agent-space",
+            "DEVOPS_EVENT_BUS_PRESENT": "true",
             "IM_INGRESS_API_NAME_PREFIX": "notiops-im-ingress-",
             "INSPECTION_EXECUTOR_FUNCTION": "notiops-inspection-executor",
             "INSPECTION_SCHEDULER_FUNCTION": "notiops-inspection-scheduler",
@@ -1589,6 +1590,8 @@
             "ORGANIZATION_ID": "",
             "ORG_MANAGEMENT_ACCOUNT_ID": "",
             "REPORTS_CDN_DOMAIN": "reports.example.invalid",
+            "SECURITY_DIGEST_FUNCTION": "notiops-security-digest",
+            "SECURITY_TABLE": "notiops-security",
             "SKILLS_BUCKET": "notiops-data-444455556666-us-east-1",
             "STACKSET_CALL_AS": "",
             "WEB_CHAT_TABLE": {
@@ -2190,24 +2193,20 @@
             },
             {
               "Action": [
-                "rds:DescribeDBInstances",
-                "rds:DescribeDBClusters",
-                "elasticache:DescribeCacheClusters",
-                "elasticache:DescribeReplicationGroups"
+                "dynamodb:Query",
+                "dynamodb:GetItem",
+                "dynamodb:PutItem",
+                "dynamodb:UpdateItem"
               ],
               "Effect": "Allow",
-              "Resource": "*",
-              "Sid": "InspectionResourceInventoryReadOnly"
+              "Resource": "arn:aws:dynamodb:us-east-1:444455556666:table/notiops-security",
+              "Sid": "SecurityDigestTableReadWrite"
             },
             {
-              "Action": "iam:PassRole",
-              "Condition": {
-                "StringEquals": {
-                  "iam:PassedToService": "aidevops.amazonaws.com"
-                }
-              },
+              "Action": "lambda:InvokeFunction",
               "Effect": "Allow",
-              "Resource": "arn:aws:iam::444455556666:role/*"
+              "Resource": "arn:aws:lambda:us-east-1:444455556666:function:notiops-security-digest",
+              "Sid": "SecurityDigestInvoke"
             }
           ],
           "Version": "2012-10-17"
@@ -2232,6 +2231,17 @@
           "Statement": [
             {
               "Action": [
+                "rds:DescribeDBInstances",
+                "rds:DescribeDBClusters",
+                "elasticache:DescribeCacheClusters",
+                "elasticache:DescribeReplicationGroups"
+              ],
+              "Effect": "Allow",
+              "Resource": "*",
+              "Sid": "InspectionResourceInventoryReadOnly"
+            },
+            {
+              "Action": [
                 "aidevops:ListAssociations",
                 "aidevops:AssociateService",
                 "aidevops:ValidateAwsAssociations",
@@ -2246,6 +2256,16 @@
               ],
               "Effect": "Allow",
               "Resource": "arn:aws:aidevops:us-east-1:444455556666:agentspace/*"
+            },
+            {
+              "Action": "iam:PassRole",
+              "Condition": {
+                "StringEquals": {
+                  "iam:PassedToService": "aidevops.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "arn:aws:iam::444455556666:role/*"
             }
           ],
           "Version": "2012-10-17"

@@ -132,6 +132,49 @@ export function finopsPanelVisible(id: string, can: (k: string) => boolean): boo
   } as Record<string, boolean>)[id] ?? true;
 }
 
+/** 板块 id（BFF `orgOnlySections`）→ 给人看的名字。 */
+const ORG_SECTION_LABELS: Record<string, [string, string]> = {
+  budgetAlerts: ["预算", "Budgets"],
+  potentialSavings: ["潜在节省", "Potential savings"],
+  devOpsAgentCost: ["DevOps Agent 费用", "DevOps Agent cost"],
+  anomalies: ["CE 成本异常", "CE anomalies"],
+  coverage: ["RI/SP 覆盖率", "RI/SP coverage"],
+};
+
+/**
+ * 选中成员账号时，说清楚这些成本数是什么口径（2026-11-05 多账号审查 C-1）。
+ *
+ * 原来 BFF 一直返回 `orgOnlySections`，前端一个字都不显示：预算 / 节省建议 / CE 异常 / RI·SP
+ * 覆盖率是**全组织**的数，挂在成员名下没有任何标注。跨 Payer 成员拿不到凭证时，成本数多半是 0，
+ * 也要直说不是它的。组织视图（没选账号）不显示。
+ */
+export function FinopsScopeNotice({ data, zh }: { data: FinopsDashboardData; zh: boolean }) {
+  const acct = data.accountScope || "";
+  if (!acct) return null;
+  const box = (warn: boolean, text: string) => (
+    <div role="note" style={{ fontSize: 12.5, lineHeight: 1.5, margin: "6px 0 10px", padding: "8px 12px", borderRadius: 9,
+      color: "var(--text)", border: `1px solid ${warn ? "rgba(209,50,18,.35)" : "var(--line)"}`,
+      background: warn ? "rgba(209,50,18,.06)" : "var(--card)" }}>{text}</div>
+  );
+  if (data.costScopeUnreachable) {
+    return box(true, zh
+      ? `账号 ${acct} 不在部署账号所在的组织里，而且拿不到它的只读角色（账号停用或角色不可用），下面的成本数不是这个账号的。请在「更多 → 管理 → 账户」检查它的接入。`
+      : `Account ${acct} is outside the deployment account's organization and its read-only role is unavailable (account disabled or role not assumable), so the cost figures below are not this account's. Check its onboarding under More → Admin → Accounts.`);
+  }
+  const orgOnly = (data.orgOnlySections || []).map((k) => ORG_SECTION_LABELS[k]).filter(Boolean)
+    .map(([z, e]) => (zh ? z : e));
+  const own = data.costScopeSource === "member";
+  const head = own
+    ? (zh ? `数据来自账号 ${acct} 自己的账单。` : `Figures come from account ${acct}'s own bill.`)
+    : (zh ? `支出、趋势、Top 服务、环比、预测已按账号 ${acct} 过滤。` : `Spend, trend, top services, MoM and forecast are filtered to account ${acct}.`);
+  if (!orgOnly.length) return box(false, head);
+  const src = data.costDataSourceAccountId && data.costDataSourceAccountId !== acct ? data.costDataSourceAccountId : "";
+  const tail = zh
+    ? `${orgOnly.join("、")}无法按账号拆分，显示的是组织合计口径${src ? `（数据来自 ${src}）` : ""}。`
+    : `${orgOnly.join(", ")} cannot be split by account and show organization-wide totals${src ? ` (from ${src})` : ""}.`;
+  return box(false, `${head}${zh ? "" : " "}${tail}`);
+}
+
 export default function FinopsDashboard({ dashboardId, onOpenDashboard, data: dataProp, can = () => true, onAsk, accountId = "" }: Props) {
   const { locale } = useLocale();
   const zh = locale !== "en";
@@ -279,6 +322,7 @@ export default function FinopsDashboard({ dashboardId, onOpenDashboard, data: da
 
   return (
     <div style={{ maxWidth: dashboardId ? 1200 : 900, margin: "0 auto", padding: dashboardId ? "4px 14px 20px" : "8px 24px 40px", width: "100%" }}>
+      <FinopsScopeNotice data={data} zh={zh} />
       {!dashboardId && (<>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginTop: 6 }}>
         {[

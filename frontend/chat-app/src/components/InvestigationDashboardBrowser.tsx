@@ -36,7 +36,7 @@ export default function InvestigationDashboardBrowser({
   data?: AlarmDashboardData;
   can?: (key: string) => boolean;
   // opts 原样转给 ChatApp：事件收件箱卡片会带 { deep: true } 要求开「深度调查（直连）」。
-  onInvestigate?: (query: string, opts?: { deep?: boolean }) => void;
+  onInvestigate?: (query: string, opts?: { deep?: boolean; account?: string }) => void;
   onNotify?: (query: string) => void;
   /** 告警数据由上层托管（data prop）时，「重试」要请上层重取；不传则内容组件本地重拉。 */
   onReload?: () => void;

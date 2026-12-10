@@ -1471,6 +1471,50 @@ def send_report(chat_id: str, root_message_id: str, status: str, priority: str,
     logger.warning("v2 report card rejected — falling back to v1 schema")
     _send_card(chat_id, root_message_id, _report_card_v1(**kwargs))
 
+def send_card(chat_id: str, card: dict) -> str:
+    """Post a pre-built interactive card into a chat; return its message id ("om_…") or "".
+
+    Added for the security digest (`security_digest/deliver.py`), which builds its own
+    JSON 2.0 card and needs the message id: follow-ups ("#1201-2 深挖结论") are posted
+    as replies to it, and the digest record stores it so IM questions can be mapped back.
+    `send_markdown` returns only a bool, so it cannot serve that.
+
+    "" means "not delivered" (not configured, no chat id, API error) — the caller
+    records the failure; this never raises.
+    """
+    if not is_configured():
+        logger.warning("Feishu not configured — skipping send_card")
+        return ""
+    return _send_card_returning_id(chat_id, None, card)
+_MESSAGE_ID_RE = _re.compile(r"^om_[0-9A-Za-z_-]{6,128}$")
+def update_card(message_id: str, card: dict) -> bool:
+    """Patch a card this app sent (`PATCH /im/v1/messages/:message_id`, same call as
+    `update_live_card`). Added for the security digest: the daily tick turns an expired,
+    unanswered vuln-ignore summary card into its final state (no buttons). The card must
+    declare `config.update_multi: true` before and after. True = Feishu returned code 0;
+    never raises. The id is shape-checked because it goes into the URL path.
+    """
+    if not is_configured() or not _MESSAGE_ID_RE.match(str(message_id or "")):
+        return False
+    token = _get_token()
+    if not token:
+        return False
+    body = json.dumps({"content": json.dumps(card, ensure_ascii=False)}, ensure_ascii=False).encode("utf-8")
+    req = Request(f"{OPENAPI_BASE}/im/v1/messages/{message_id}", data=body, method="PATCH")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Content-Type", "application/json; charset=utf-8")
+    try:
+        with safe_urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("code") != 0:
+                logger.warning("Feishu update_card error: code=%s msg=%s", data.get("code"), data.get("msg"))
+                return False
+            return True
+    except Exception as e:
+        logger.warning("Feishu update_card error: %s", type(e).__name__)
+        return False
+
+
 def send_markdown(chat_id: str, markdown: str, *, locale: str = "zh") -> bool:
     """Post a standalone markdown body into a chat. Returns True on success.
 

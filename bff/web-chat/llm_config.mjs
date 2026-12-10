@@ -180,7 +180,8 @@ const GATEWAY_MODEL_ID_RE = /^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
 // 接受的值（再高有的后端直接 400），要更大由 Admin 在条目上改。
 export const GATEWAY_DEFAULT_OUTPUT_LIMIT = 8192;
 const SURFACES = new Set(["webchat", "im"]);
-const BACKEND_TASKS = ["phd_translate", "devops_report_summarize"];
+// security_digest_summarize：安全日报的模型总结（security_digest/summarize.py，2026-12）。
+const BACKEND_TASKS = ["phd_translate", "devops_report_summarize", "security_digest_summarize"];
 // bedrock-mantle 端点所在区域白名单；region 白名单化，避免被写进 base_url 打到任意主机。
 // 名单取自 Responses API 文档的 "Supported Regions and Endpoints"，与 Python 侧
 // `shared/llm_provider._MANTLE_REGIONS` 保持一致 —— 两边不一致会造成「这边存得进去、
@@ -1100,6 +1101,7 @@ async function writeAudit(prevItem, nextCfg, actor) {
 const TASK_PROJECTION = {
   phd_translate: "appconfig#phd",
   devops_report_summarize: "appconfig#devops_agent",
+  security_digest_summarize: "appconfig#security_digest",
 };
 const PROJECTION_SK = "bedrock_model_id";
 /**
@@ -1766,7 +1768,16 @@ export async function apiTestLlmModel(body) {
   // `source`：管理页来源列表上每一行的「测试」按钮要验**那一行**的凭证（备用来源也要能在
   // 拖上去之前先验），所以允许显式指定 iam / api_key；不传就是排在最前的 Bedrock 来源。
   const src = String(body?.source || "");
-  const cred = await probeCredential(["iam", "api_key"].includes(src) ? src : undefined);
+  // 🔴 「先测再存」（2026-11）：Bedrock API Key 抽屉里填了还没保存的 Key → 用**这把**测。
+  //    原来只读已保存的，测试按钮要先保存才能点 —— 而保存立即生效，Key 正在用的时候一把错 Key
+  //    一存，所有对话就断了。只在指名 `source: "api_key"` 时收，别的来源不受影响。
+  //    ⚠️ 校验与网关 Key 同一条（可打印 ASCII、无空白）：它要原样进 Authorization 头，换行等于头注入。
+  const formKey = src === "api_key" ? String(body?.api_key ?? "").trim() : "";
+  if (formKey && (formKey.length < 8 || formKey.length > 4096 || !/^[\x21-\x7e]+$/.test(formKey))) {
+    return { error: "api_key looks wrong (8-4096 printable characters, no spaces)", status: 400 };
+  }
+  const cred = formKey ? { mode: "api_key", key: formKey }
+    : await probeCredential(["iam", "api_key"].includes(src) ? src : undefined);
   if (src === "api_key" && cred.mode !== "api_key") {
     // 指名要验 Key、Key 却没配：别悄悄换成部署角色去验，那是假绿。
     return { model_id: modelId, result: "not_configured", latency_ms: 0, credential: "api_key" };

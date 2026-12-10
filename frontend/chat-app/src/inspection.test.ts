@@ -165,6 +165,8 @@ const INSPECTION_SRC = [
   "components/inspection/idleDetailUtil.ts",
   // 高负载页对齐闲置页（2026-10）：表格 + 结论先行抽屉 + 纯函数；两张表共用的小部件。
   "components/inspection/HighLoadTable.tsx",
+  "components/inspection/HighLoadCalendar.tsx",
+  "components/inspection/highLoadDays.ts",
   "components/inspection/HighLoadDetail.tsx",
   "components/inspection/highLoadUtil.ts",
   "components/inspection/tableParts.tsx",

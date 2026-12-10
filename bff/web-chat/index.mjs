@@ -22,7 +22,8 @@ import { normalizeTopic } from "./topic.mjs";
 import { createWaitHint } from "./wait_hint.mjs";
 import { modelFailureText, interruptedNote, isBusyError, busyText, stoppedNote } from "./turn_errors.mjs";
 import { executeAction, casesSummary, casesDashboard, describeServices, getCasesTrends, casesOrgSummary } from "./support.mjs";
-import { listAccounts, deploymentInfo } from "./accounts.mjs";
+import { listAccounts, deploymentInfo, listEnabledMemberAccounts } from "./accounts.mjs";
+import { resolveTurnAccount } from "./account_mention.mjs";
 import { listSkills, getSkill, saveSkill, deleteSkill, skillExists, listVersions, rollbackSkill, importSkillZip, seedPresetSkills } from "./skills.mjs";
 import { uploadSkillToDevopsAgent, removeSkillFromDevopsAgent, listDevopsAgentTargets, checkSkillDevopsStatus } from "./devops_agent_skills.mjs";
 import { getHealthDashboard, getHealthOpenIssueCount, getHealthEventDetail } from "./health.mjs";
@@ -30,6 +31,11 @@ import { getFinopsDashboard, getDeepDive, getTagKeys, getTagValues, getTagCost }
 import { curCube, curCredit, curExtendedSupport, curSavingsPlans } from "./cur_dashboard.mjs";
 import { getSecurityDashboard, taCheckResources } from "./security.mjs";
 import { getGuarddutyDashboard, getBackupDashboard, getSecurityOrgSummary } from "./secops.mjs";
+import {
+  apiGetSecuritySettings, apiPutSecuritySettings, apiDetectSecurityAdmins, apiTestSecurityDigest,
+  apiListSecurityFindings, apiRefreshSecurityFindings,
+  apiListSecurityIgnores, apiCreateSecurityIgnore, apiRevokeSecurityIgnore,
+} from "./security_findings.mjs";
 import { getAlarmDashboard, getAlarmOrgSummary } from "./alarms.mjs";
 import { getEosDashboard, getEosOrgSummary } from "./eos.mjs";
 import { getOverview as getInspectionOverview, getFindings as getInspectionFindings, getFinding as getInspectionFinding, getSeries as getInspectionSeries, getScope as getInspectionScope, getConfig as getInspectionConfig, putExclusion as putInspectionExclusion, renewExclusion as renewInspectionExclusion, deleteExclusion as deleteInspectionExclusion, putSchedule as putInspectionSchedule, putRules as putInspectionRules, triggerRun as triggerInspectionRun, judgeFinding as judgeInspectionFinding, getResources as getInspectionResources, kindOfFinding, inspectionConfigured } from "./inspection.mjs";
@@ -50,13 +56,22 @@ const INSPECTION_KIND_NAV = Object.freeze({
 import { adminMfaGate, apiMyMfa, apiResetUserMfa } from "./mfa.mjs";
 import { apiResetUserPassword, apiSetUserEmail } from "./passwords.mjs";
 import { apiListRoles, apiSaveRole, apiDeleteRole, apiListUsers, apiPutUser, apiGetModules, apiPutModules, apiAllCapabilities, apiCreateUser, apiDeleteUser, apiListGroups, apiPutGroupMap, apiCreateGroup, apiDeleteGroup, apiListGroupMembers, apiAddUserToGroup, apiRemoveUserFromGroup, apiGetEol, apiPutEol } from "./admin.mjs";
-import { isAccountVisible, filterVisibleAccounts, visibleAccountSet, listVisibility, getVisibility, putVisibility, deleteVisibility } from "./account_visibility.mjs";
+import { isAccountVisible, filterVisibleAccounts, visibleAccountSet, listVisibility, getVisibility, putVisibility, deleteVisibility, agentAllowedAccounts, withDeploymentAccount } from "./account_visibility.mjs";
 import { listMemberAccounts, onboardAccount, onboardStatus, setAccountEnabled, offboardAccount, associateDevopsAgent, devopsAgentAssocStatus, generateLaunchStackUrl, manualPayloadSave, testDaConnection, inspectionCrossAccountStatus, verifyAndRegisterCollectionRole, generateCollectionStackUrl, oneClickOnboardAvailable, associateInspectionSource } from "./member_accounts.mjs";
 import { apiGetNotificationConfig, apiPutNotificationConfig, apiTestNotificationSend } from "./feishu_config.mjs";
 import { apiGetDingtalkConfig, apiPutDingtalkConfig, apiTestDingtalkSend } from "./dingtalk_config.mjs";
 import { apiGetSlackConfig, apiPutSlackConfig, apiTestSlackSend } from "./slack_config.mjs";
 import { apiGetAliyunConfig, apiPutAliyunConfig } from "./aliyun_config.mjs";
 import { apiGetLlmConfig, apiPutLlmConfig, apiGetCandidates, apiPutBedrockKey, apiPutGateway, apiGetGatewayModels, apiTestLlmModel, apiListLlmAudit, apiRollbackLlmConfig, apiGetModels, apiGetBackendTasks, apiPutBackendTasks, apiGetLlmStatus, resolveForStream } from "./llm_config.mjs";
+
+// 账号可见性门禁要知道「部署账号是谁」—— 部署账号**恒可见**（account_visibility.mjs 的
+// 契约），限制只作用于成员账号。2026-11-05 现网 + 客户报：门禁调 `isAccountVisible` 时
+// 一直没传这个参数，于是被限制只看部分成员账号的用户，只要请求里**显式带上**部署账号号
+// （开案例卡的账号下拉默认选中的就是它），就被 403 account_forbidden 挡掉 ——
+// 「从系统所在账号无法创建 case」。CDK 恒注入 DEPLOY_ACCOUNT_ID（web-chat-core.ts）；
+// 单账号部署再兜一层 LOCKED_ACCOUNT_ID。都没有时传空串 = 与改动前同一行为（不放宽）。
+const GATE_DEPLOY_ACCOUNT = String(process.env.DEPLOY_ACCOUNT_ID
+  || process.env.LOCKED_ACCOUNT_ID || "").trim();
 
 const enc = new TextEncoder();
 const sse = (event, data) => enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -187,6 +202,12 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       authBody = JSON.parse(event.isBase64Encoded ? Buffer.from(event.body || "", "base64").toString("utf8") : (event.body || "{}"));
     } catch { /* 非 JSON body（如无 body 的 GET）→ 空对象 */ }
     const eff = await effective(sub, groups);
+    // 交给数据层做 `visible.has(id)` 过滤的可见集合 —— **并上部署账号**（2026-11-05 审查 A-4）。
+    // `visibleAccountSet` 只描述成员账号的可见性（部署账号恒可见），直接交下去的话，受限用户
+    // 的统一视图里部署账号自己的 finding / 成本异常 / 告警全被滤掉、单选部署账号「手动跑一轮」
+    // 报「没有账号 <部署账号> 的可见权限」。与已修的门禁（`GATE_DEPLOY_ACCOUNT`）同一个口径。
+    const visibleWithDeploy = async () =>
+      withDeploymentAccount(await visibleAccountSet(sub, groups, eff), GATE_DEPLOY_ACCOUNT);
     const gate = await authorize({ method, path, query: q, body: authBody }, eff);
     if (!gate.allow) return json(gate.status || 403, { error: "forbidden", required: gate.required });
     // 「管理」页（nav:admin = 全部 /admin/*）要求调用者已绑定验证器 —— 用户池不是「关闭」档时。见 mfa.mjs 文件头。
@@ -275,6 +296,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       //    把大段注释写进数组里会把 `isAccountVisible` 顶出那个窗口。
       const accountCandidates = [
         q && q.account,
+        q && q.account_id,  // DELETE /skills/{id}/devops-agent?account_id=（审查 A-6）
         authBody && authBody.account_id,
         authBody && authBody.account,
         authBody && authBody.action && authBody.action.account_id,  // /actions/execute
@@ -283,7 +305,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       for (const cand of accountCandidates) {
         const id = String(cand || "").trim();
         if (!id) continue;
-        if (!(await isAccountVisible(id, sub, groups, eff))) {
+        if (!(await isAccountVisible(id, sub, groups, eff, GATE_DEPLOY_ACCOUNT))) {
           return json(403, { error: "account_forbidden", account: id });
         }
       }
@@ -297,7 +319,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
         for (const a of authBody.accounts) {
           const id = String(a || "").trim();
           if (!id) continue;
-          if (!(await isAccountVisible(id, sub, groups, eff))) {
+          if (!(await isAccountVisible(id, sub, groups, eff, GATE_DEPLOY_ACCOUNT))) {
             return json(403, { error: "account_forbidden", account: id });
           }
         }
@@ -407,6 +429,42 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
     }
     if (method === "GET" && path.endsWith("/admin/eol")) {
       return json(200, await apiGetEol());
+    }
+    // ── Admin: 安全服务（安全日报的委派管理员 / 门槛 / 账号范围 / 隐私；security_findings.mjs）──
+    // ⚠️ detect 要排在 GET/PUT 之前：三条都以 /admin/security-services 开头，但 endsWith 互不遮蔽。
+    // 忽略清单（M3b）：可见集合与 /security/findings 同一个原值 —— 规则和审计按「涉及的账号都看得见」过滤，
+    // "*" 范围的规则只给 "*" 的人；新建按漏洞编号时，作用范围就是这个集合。
+    const secIgnoreRevoke = /\/admin\/security-services\/ignores\/([0-9a-f]{12})\/revoke$/.exec(path);
+    if (method === "POST" && secIgnoreRevoke) {
+      const r = await apiRevokeSecurityIgnore(secIgnoreRevoke[1], actorOf(), await visibleAccountSet(sub, groups, eff),
+        { deployAccount: GATE_DEPLOY_ACCOUNT });
+      return json(r.status, r.body);
+    }
+    if (method === "GET" && path.endsWith("/admin/security-services/ignores")) {
+      const r = await apiListSecurityIgnores(await visibleAccountSet(sub, groups, eff),
+        { deployAccount: GATE_DEPLOY_ACCOUNT });
+      return json(r.status, r.body);
+    }
+    if (method === "POST" && path.endsWith("/admin/security-services/ignores")) {
+      const r = await apiCreateSecurityIgnore(authBody, actorOf(), await visibleAccountSet(sub, groups, eff),
+        { deployAccount: GATE_DEPLOY_ACCOUNT });
+      return json(r.status, r.body);
+    }
+    if (method === "POST" && path.endsWith("/admin/security-services/test-digest")) {
+      const r = await apiTestSecurityDigest(authBody, actorOf());
+      return json(r.status, r.body);
+    }
+    if (method === "POST" && path.endsWith("/admin/security-services/detect")) {
+      const r = await apiDetectSecurityAdmins(actorOf());
+      return json(r.status, r.body);
+    }
+    if (method === "GET" && path.endsWith("/admin/security-services")) {
+      const r = await apiGetSecuritySettings();
+      return json(r.status, r.body);
+    }
+    if (method === "PUT" && path.endsWith("/admin/security-services")) {
+      const r = await apiPutSecuritySettings(authBody, actorOf());
+      return json(r.status, r.body);
     }
     if (method === "PUT" && path.endsWith("/admin/eol")) {
       const r = await apiPutEol(authBody.overrides);
@@ -716,7 +774,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       // 可见性回收生效于历史会话：会话记录了接触过的成员账号，
       // 不在当前可见集内的会话从列表隐藏（数据仍在 DDB，恢复可见性即回来）
       const convs = await listConversations(sub);
-      const vis = await visibleAccountSet(sub, groups, eff);
+      const vis = await visibleWithDeploy();
       const filtered = vis === "*" ? convs : convs.filter((c) => !c.accountId || vis.has(String(c.accountId)));
       return json(200, { conversations: filtered });
     }
@@ -810,12 +868,12 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
     // POST   /skills/{id}/devops-agent     发布(body.account_id 空=本账号;否则跨 payer)
     // DELETE /skills/{id}/devops-agent     从 DevOps Agent 撤下(query.account_id 指定目标)
     if (method === "GET" && path.endsWith("/skills/devops-agent/targets")) {
-      return json(200, { targets: await listDevopsAgentTargets() });
+      return json(200, { targets: await listDevopsAgentTargets({ visible: await visibleWithDeploy() }) });
     }
     // GET /skills/{id}/devops-agent/status  回查每个已发布目标里这份 skill 是否真的还在（GetAsset），
     //    顺带清掉已经不存在的记账（见 checkSkillDevopsStatus）。发布对话框打开时调。
     if (method === "GET" && skillDevopsStatusMatch) {
-      try { return json(200, await checkSkillDevopsStatus(decodeURIComponent(skillDevopsStatusMatch[1]))); }
+      try { return json(200, await checkSkillDevopsStatus(decodeURIComponent(skillDevopsStatusMatch[1]), { visible: await visibleWithDeploy() })); }
       catch (e) { return json(e?.code === "bad_request" ? 400 : 500, errBody(e)); }
     }
     if (method === "POST" && skillDevopsMatch) {
@@ -903,7 +961,19 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       return json(200, await markNotificationsRead(b.upto_ts));
     }
     if (method === "GET" && path.endsWith("/notifications")) {
-      return json(200, await listNotifications());
+      // 收件箱是账号级共享一份（store.mjs 一期设计），行上带 `account`。受限用户只看
+      // 部署账号 + 可见成员的条目（2026-11-05 审查 A-5：以前原样返回全部，包括不可见账号的
+      // 定时任务完成通知和它的报告链接）。不带账号的行（老数据 / 系统级）照旧给。
+      const vis = await visibleWithDeploy();
+      const res = await listNotifications();
+      if (vis !== "*" && res && Array.isArray(res.items)) {
+        const items = res.items.filter((n) => !n.account || vis.has(String(n.account)));
+        if (items.length !== res.items.length) {
+          return json(200, { ...res, items, total: items.length, truncated: false,
+                             bySource: null, filtered: true });
+        }
+      }
+      return json(200, res);
     }
     // ── AWS Health Dashboard 实时视图(通知主题重点区块)──
     // GET /health/dashboard        服务运行状况 + 账户运行状况 + 计划变更(近7天,超出给控制台链接)
@@ -912,16 +982,28 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       return json(200, await getHealthOpenIssueCount());
     }
     if (method === "GET" && path.endsWith("/health/dashboard")) {
-      return json(200, await getHealthDashboard(q.account || ""));
+      // 受限用户不给 org 视图（审查 A-5，见 health.mjs::getHealthDashboard 的 orgViewAllowed）。
+      const vis = await visibleWithDeploy();
+      return json(200, await getHealthDashboard(q.account || "", { orgViewAllowed: vis === "*" }));
     }
     // 单个 Health 事件完整详情(渐进式加载:点"显示完整通知"/深入调查时按 arn 拉全)
     if (method === "GET" && path.endsWith("/health/event")) {
       const arn = (event.queryStringParameters && event.queryStringParameters.arn) || "";
-      return json(200, await getHealthEventDetail(decodeURIComponent(arn)));
+      // `?account=` = 事件所属账号（审查 A-1）；可见性已由上面集中门禁的 `q.account` 校验。
+      return json(200, await getHealthEventDetail(decodeURIComponent(arn), q.account || "",
+        { deploymentAccountId: GATE_DEPLOY_ACCOUNT }));
     }
     // ── FinOps 仪表盘（FinOps 主题的仪表盘区块，只读，独立于聊天/LLM）──
     // GET /finops/dashboard   一次拿齐 Budget 预警 + CUR/Athena 状态 + DevOps Agent 成本
     // ── 客户 CUR 仪表盘（4 个 sheet 数据端点，当天缓存）──
+    // 🔴 CUR 是 payer 级行级明细，按账号拆的成本一行不少（2026-11-05 审查 A-5）。账号可见性
+    //    受限的用户请求 `?account=<不可见成员>` 会被 403，这四个端点却原样给全组织的明细。
+    //    这里不做行级过滤（数据由客户自建的 MCP 返回，列名不归我们管，过滤错了就是静默漏数），
+    //    受限用户直接不给，前端显示 `visibility_restricted` 的说明。
+    if (method === "GET" && path.includes("/cur-dash/")
+        && (await visibleWithDeploy()) !== "*") {
+      return json(200, { available: false, reason: "visibility_restricted" });
+    }
     if (method === "GET" && path.endsWith("/cur-dash/cube")) {
       return json(200, await curCube(q.days || "30", q.from || "", q.to || ""));
     }
@@ -938,7 +1020,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       // ⚠️ `visible` 给 dailyAnomaly 段用：它的行带 account_id，org 视图
       //    （不选账号）把全部账号的异常摊开 —— 数据层「不给就拒」，
       //    这里是唯一有 sub/groups/eff 的地方（与 /inspection/findings 同型）。
-      const finopsVis = await visibleAccountSet(sub, groups, eff);
+      const finopsVis = await visibleWithDeploy();
       return json(200, filterDashboard("nav:finops",
         await getFinopsDashboard(q.account || "", { visible: finopsVis }), eff));
     }
@@ -959,17 +1041,30 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       }
     }
     if (method === "GET" && path.endsWith("/security/org-summary")) {
-      const vis = await visibleAccountSet(sub, groups, eff);
+      const vis = await visibleWithDeploy();
       return json(200, await getSecurityOrgSummary(vis));
     }
     if (method === "GET" && path.endsWith("/security/guardduty")) {
       return json(200, await getGuarddutyDashboard(q.account || ""));
     }
+    // ── 安全日报 · 全组织高危 findings（security_findings.mjs；门禁 nav:security:findings）──
+    // 🔴 可见集合用 visibleAccountSet 的**原值**（不并部署账号）：rowVisible 自己把部署账号当恒可见，
+    //    而「没接入的账号只给 "*"」这条要靠原值判断 —— withDeploymentAccount 会把 "*" 以外的
+    //    集合都变成 Set，语义不变，但这里不需要它。
+    if (method === "GET" && path.endsWith("/security/findings")) {
+      const r = await apiListSecurityFindings(await visibleAccountSet(sub, groups, eff),
+        { deployAccount: GATE_DEPLOY_ACCOUNT });
+      return json(r.status, r.body);
+    }
+    if (method === "POST" && path.endsWith("/security/findings/refresh")) {
+      const r = await apiRefreshSecurityFindings(actorOf());
+      return json(r.status, r.body);
+    }
     if (method === "GET" && path.endsWith("/investigate/backup")) {
       return json(200, await getBackupDashboard(q.account || ""));
     }
     if (method === "GET" && path.endsWith("/investigate/alarms/org-summary")) {
-      const vis = await visibleAccountSet(sub, groups, eff);
+      const vis = await visibleWithDeploy();
       return json(200, await getAlarmOrgSummary(vis));
     }
     if (method === "GET" && path.endsWith("/investigate/alarms")) {
@@ -982,7 +1077,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       return json(200, await getEosDashboard(q.account || "", { refresh }));
     }
     if (method === "GET" && path.endsWith("/lifecycle/eos/org-summary")) {
-      const vis = await visibleAccountSet(sub, groups, eff);
+      const vis = await visibleWithDeploy();
       return json(200, await getEosOrgSummary(vis));
     }
     // ── 资源巡检看板（只读；门禁 nav:inspection，见 capabilities.json）──
@@ -1018,7 +1113,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       // `?all=1` = 统一视图（跨账号的运行状态 + KPI）。与 findings 同一套门：
       // 可见账号集合在这里算并传下去（上面那道门禁认不出不带账号的请求）。
       const ovAll = String(q.all || "") === "1" && !q.account;
-      const ovVis = ovAll ? await visibleAccountSet(sub, groups, eff) : null;
+      const ovVis = ovAll ? await visibleWithDeploy() : null;
       return json(200, filterDashboard("nav:inspection",
         await getInspectionOverview(q.account || "",
           { allAccounts: ovAll, visible: ovVis }), eff));
@@ -1041,7 +1136,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       //    （同一形态今天刚在 renewExclusion 上踩过：key 里带账号而门禁不认。）
       const allAccounts = String(q.all || "") === "1" && !q.account;
       const visible = allAccounts
-        ? await visibleAccountSet(sub, groups, eff)
+        ? await visibleWithDeploy()
         : null;
       return json(200, await getInspectionFindings(q.account || "", {
         kind: q.kind || "", severityMin: q.severity_min || "",
@@ -1088,7 +1183,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
     //    `body.account_id` / `body.key`，而这个端点**一个账号参数都不传**，
     //    于是那道门自然放行。读侧一直漏着。
     if (method === "GET" && path.endsWith("/inspection/scope")) {
-      const vis = await visibleAccountSet(sub, groups, eff);
+      const vis = await visibleWithDeploy();
       return json(200, await getInspectionScope({
         account: q.account || "", visible: vis,
       }));
@@ -1128,7 +1223,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
         inspRenewMatch[1], authBody.key,
         {
           days: authBody.days, actor: sub,
-          visible: await visibleAccountSet(sub, groups, eff),
+          visible: await visibleWithDeploy(),
         }));
     }
     // 「挪出白名单」（2026-09-01）。此前清单上唯一的动作是「续期 30 天」——
@@ -1142,14 +1237,14 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
       //    resource_id / level / reason，也就是越权**读**。
       return json(200, await deleteInspectionExclusion(
         inspDelMatch[1], authBody.key,
-        { actor: sub, visible: await visibleAccountSet(sub, groups, eff) }));
+        { actor: sub, visible: await visibleWithDeploy() }));
     }
     if (method === "POST" && inspScopeMatch) {
       // 🔴 这条是最贵的：body 里的 `account_id` + `level:"account"` 能把
       //    **任意账号**整体写出巡检范围，而整账号排除没有任何运行时信号。
       return json(200, await putInspectionExclusion(
         inspScopeMatch[1], authBody,
-        { actor: sub, visible: await visibleAccountSet(sub, groups, eff) }));
+        { actor: sub, visible: await visibleWithDeploy() }));
     }
     if (method === "PUT" && inspSchedMatch) {
       return json(200, await putInspectionSchedule(
@@ -1185,7 +1280,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
     //    也就是说「批量」曾经比「单个」权限更大。数据层做成「不给 visible
     //    就拒」，而这里是唯一有 `sub` / `groups` / `eff` 的地方。
     if (method === "POST" && path.endsWith("/inspection/run")) {
-      const vis = await visibleAccountSet(sub, groups, eff);
+      const vis = await visibleWithDeploy();
       return json(200, await triggerInspectionRun(
         authBody.account || q.account || "", authBody,
         { actor: sub, visible: vis }));
@@ -1238,7 +1333,7 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
     }
     if (method === "GET" && path.endsWith("/cases/org-summary")) {
       // 组织级汇总（Top-N 问题账号）；聚合读按用户可见账号集过滤
-      const vis = await visibleAccountSet(sub, groups, eff);
+      const vis = await visibleWithDeploy();
       return json(200, await casesOrgSummary(vis));
     }
     // ── Cases 仪表盘（只读:概览/等你回复/incident/SLA 启发式）──
@@ -1253,7 +1348,11 @@ export const handler = awslambda.streamifyResponse(async (event, responseStream)
     // ── 创建案例卡片的服务/类别目录（describe-services，只读，进程内缓存）──
     if (method === "GET" && path.endsWith("/support/services")) {
       const lang = (event.queryStringParameters && event.queryStringParameters.language) || "en";
-      return json(200, await describeServices(lang));
+      // `?account=` = 建案卡当前选中的账号：Support API 的计划闸门按调用方账号判，目录必须
+      // 用那个账号去拉（见 support.mjs::describeServices）。可见性已由上面集中门禁的
+      // `q.account` 那一项校验过；数据层 `supportClientFor` 再拦一次未注册 / 停用的账号。
+      const acct = (event.queryStringParameters && event.queryStringParameters.account) || "";
+      return json(200, await describeServices(lang, acct));
     }
     // ── 执行已确认的写操作（创建/回复/关闭 case）──
     // 前端在用户点击确认卡后调用；执行不经过 LLM，严格按确认的参数。
@@ -1394,7 +1493,12 @@ async function streamChat(event, responseStream, { sub, groups, onSseStart }) {
   // 旧标签页会一直发 "security"，并能靠 ensureConversation 在库里**新建**一条永远改不了的
   // security 会话头。归一必须落在这里 —— 它同时喂给 ensureConversation 和 invokeAgent。
   const topic = normalizeTopic(body.topic);
-  const accountId = (body.account_id || "").toString(); // 多账号：本轮目标 AWS 账号（缺省=部署账号）
+  // 多账号：本轮目标 AWS 账号（缺省=部署账号）。`let`：这句话里点名了另一个可见账号时，下面
+  // 会把**这一轮**改成它（审查 B-2）；会话头上记的仍是 `sessionAccountId`。
+  const sessionAccountId = (body.account_id || "").toString();
+  let accountId = sessionAccountId;
+  // 这一轮的账号是不是逐轮点名改写出来的（DevOps 对话据此不碰会话存着的上下文）。
+  let turnFromMention = false;
   // 显式 /skill：本轮强制使用的 skill。**三条路径都要用它** —— agent runtime 走 payload 注入，
   // 两条直连（DevOps 对话 / 深度调查（直连））把正文内联进发给 DevOps Agent 的那段话
   // （见 devops_skill.mjs）。少接一条 = 客户点了 skill 但那一路悄悄没生效。
@@ -1528,6 +1632,30 @@ async function streamChat(event, responseStream, { sub, groups, onSseStart }) {
     await appendMessage(conversationId, { role: "user", text, ts: Date.now() })
       .catch((e) => console.error(`[BFF] /stream appendMessage(user) failed — ${safeErr(e)}`));
 
+    // ── 逐轮点名账号（2026-11-05 多账号审查 B-2）──
+    // 「444455556666 有哪些 RDS」：原来 agent 的资源工具一律按会话账号（常是部署账号）取数，
+    // 结果被当成 677 的答案。与 IM `router.apply_mentioned_account` 同一口径：点名了**一个**
+    // 已启用、且这个用户看得见的账号 → 这一轮改问它，不改会话设置；前端据 `turn_account`
+    // 帧把这条回复的账号徽标改过来。STAROps 那一轮不碰任何 AWS 账号，不做。
+    // 失败一律按会话账号走（点名识别是加分项，不能因为它把这一轮弄挂）。
+    if (!staropsDirect) {
+      try {
+        const turn = await resolveTurnAccount({
+          text, sessionAccount: sessionAccountId, deployId: GATE_DEPLOY_ACCOUNT,
+          locked: !!String(process.env.LOCKED_ACCOUNT_ID || "").trim(),
+          listMembers: listEnabledMemberAccounts,
+          visible: async () => visibleAccountSet(sub, groups || [], await effective(sub, groups || [])),
+        });
+        if (turn) {
+          accountId = turn.accountId;
+          turnFromMention = true;
+          stream.write(sse("turn_account", { account_id: accountId }));
+        }
+      } catch (e) {
+        console.warn(`[BFF] /stream mention resolve skipped — ${safeErr(e)}`);
+      }
+    }
+
     if (staropsDirect) {
       turnPath = "starops";
       // ── STAROps 对话：0 token 路径（由**客户自己的阿里云 STAROps 数字员工**回答）──
@@ -1604,6 +1732,8 @@ async function streamChat(event, responseStream, { sub, groups, onSseStart }) {
         const { runDevopsChat } = await import("./devops_chat.mjs");
         reply = await runDevopsChat({
           text, locale, accountId, conversationId, skillId, skillVersion, toggleHere,
+          // 点名的那一轮用一次性的 execution，不冲掉会话账号那段对话的上下文（审查 B-2 带出的 B-8 同型）。
+          transientSession: turnFromMention,
           emit: (evt, data) => {
             if (evt === "usage") usage = data?.usage;
             stream.write(sse(evt, data || {}));
@@ -1792,7 +1922,7 @@ async function streamChat(event, responseStream, { sub, groups, onSseStart }) {
                 // 被重试循环吞掉 → 前端 "(no response)"。事故根因，勿再跨作用域引用。）
                 const effLocal = await effective(sub, groups || []);
                 const v = await visibleAccountSet(sub, groups || [], effLocal);
-                return v === "*" ? "*" : [...v].join(",");
+                return agentAllowedAccounts(v, GATE_DEPLOY_ACCOUNT);
               })(),
               skillId, skillVersion, directTurns },
             callbacks,
@@ -1948,7 +2078,8 @@ async function streamChat(event, responseStream, { sub, groups, onSseStart }) {
     // 第 3 个参数对 STAROps 那一轮传空：同上，这一轮没碰任何 AWS 账号，会话头上不该被它
     // 改写成"这段会话属于某个成员账号"（那会连带影响成员账号可见性回收时的历史过滤）。
     // 传空只是**不改写**，老值原样留着 —— 一段会话中途切到阿里云不该丢掉之前的账号事实。
-    await touchConversation(sub, conversationId, staropsDirect ? "" : accountId,
+    // 会话头记**会话**账号，不记这一轮点名的账号（B-2：点名只管这一轮）。
+    await touchConversation(sub, conversationId, staropsDirect ? "" : sessionAccountId,
       staropsDirect ? "starops" : (objDevops && !escalateFallback ? "devops" : "notiops"));
   } catch (e) {
     // 强制日志（见上面那段说明）：这是这类失败唯一的可观测入口。

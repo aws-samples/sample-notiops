@@ -20,7 +20,7 @@
  * Health API 需 Business+ / Enterprise Support 计划,且 endpoint 仅 us-east-1。
  * 无计划 → SubscriptionRequiredException,这里捕获成 {available:false} 让前端优雅降级。
  */
-import { HealthClient, DescribeEventsCommand, DescribeEventDetailsCommand, DescribeAffectedEntitiesCommand, DescribeEventsForOrganizationCommand, DescribeAffectedAccountsForOrganizationCommand } from "@aws-sdk/client-health";
+import { HealthClient, DescribeEventsCommand, DescribeEventDetailsCommand, DescribeAffectedEntitiesCommand, DescribeEventsForOrganizationCommand, DescribeAffectedAccountsForOrganizationCommand, DescribeEventDetailsForOrganizationCommand, DescribeAffectedEntitiesForOrganizationCommand } from "@aws-sdk/client-health";
 
 // Health 全局 API 端点固定 us-east-1(即便部署主区不同)。
 const health = new HealthClient({ region: "us-east-1" });
@@ -65,11 +65,41 @@ function slim(ev) {
     statusCode: ev.statusCode || "",
     scope: ev.eventScopeCode || "",
     affectedAccounts: ev.affectedAccounts ?? null, // org 视图下：受影响账号数
-    account: ev.awsAccountId || "", // org 事件带来源账号（单账号视图为空）
+    // org 视图下受影响的账号号（2026-11-05 审查 N-1）。`OrganizationEvent` **没有**
+    // `awsAccountId` 字段 —— 以前这里读它，于是 org 视图里每条事件都标不出属于哪个账号：
+    // 按账号 chip / 「您的账户运行状况」按账号条 / 调查派发全部失效。现在用
+    // `DescribeAffectedAccountsForOrganization` 已经拿到的列表：只影响一个账号时就是它。
+    accounts: Array.isArray(ev.affectedAccountIds) ? ev.affectedAccountIds : [],
+    account: ev.awsAccountId
+      || (Array.isArray(ev.affectedAccountIds) && ev.affectedAccountIds.length === 1
+        ? ev.affectedAccountIds[0] : ""),
     startTime: ms(ev.startTime),
     endTime: ms(ev.endTime),
     lastUpdatedTime: ms(ev.lastUpdatedTime),
   };
+}
+
+/** org 视图下的描述：成员账号的事件要用 `*ForOrganization` + `awsAccountId` 才取得到
+ *  （普通 DescribeEventDetails 只认管理账号自己的事件 → 成员事件描述恒为空）。
+ *  `pairs` = [{arn, account}]，account 为空（PUBLIC / 不知道属于谁）的退回普通接口。 */
+async function fetchOrgDescriptions(pairs) {
+  const out = {};
+  const withAcct = pairs.filter((x) => x.arn && x.account);
+  for (let i = 0; i < withAcct.length; i += 10) {
+    const batch = withAcct.slice(i, i + 10);
+    try {
+      const r = await hc.send(new DescribeEventDetailsForOrganizationCommand({
+        organizationEventDetailFilters: batch.map((x) => ({ eventArn: x.arn, awsAccountId: x.account })),
+      }));
+      for (const d of r.successfulSet || []) {
+        const arn = d.event?.arn || "";
+        if (arn) out[arn] = d.eventDescription?.latestDescription || "";
+      }
+    } catch { /* 单批失败不影响其它 */ }
+  }
+  const rest = pairs.filter((x) => x.arn && !x.account && !(x.arn in out)).map((x) => x.arn);
+  Object.assign(out, await fetchDescriptions(rest));
+  return out;
 }
 
 /** 取一批事件的详情描述(latestDescription)。describe-event-details 一次最多 10 个 ARN。 */
@@ -93,7 +123,7 @@ async function fetchDescriptions(arns) {
  *   { available, serviceIssues, accountIssues, scheduledChanges, otherCount, links }
  * 每块是 { items:[...], moreCount:n }（moreCount>0 → 前端提示"还有 n 条去控制台"）。
  */
-export async function getHealthDashboard(accountId) {
+export async function getHealthDashboard(accountId, { orgViewAllowed = true } = {}) {
   hc = health; // 请求级重置（见上）
   try {
     const creds = await credsFor(accountId); // null = 部署账号
@@ -104,7 +134,11 @@ export async function getHealthDashboard(accountId) {
   let events = [];
   // org 模式且未选具体账号 → 组织视图（Health organizational view，一次调用全组织事件；
   // 管理账号需已 enable-health-service-access。失败自动回退单账号视角）。
-  const orgWide = !String(accountId || "").trim() && !!(process.env.ORGANIZATION_ID || "").trim();
+  // ⚠️ `orgViewAllowed`（2026-11-05 审查 A-5）：账号可见性受限的用户不给 org 视图 ——
+  //    否则他请求 `?account=<不可见成员>` 会被 403，打开通知页默认视角却能看到全组织的
+  //    事件。路由层按可见集合算这一项；受限用户看到的是部署账号自己的视角。
+  const orgWide = orgViewAllowed && !String(accountId || "").trim()
+    && !!(process.env.ORGANIZATION_ID || "").trim();
   let orgUsed = false;
   if (orgWide) {
     try {
@@ -123,6 +157,7 @@ export async function getHealthDashboard(accountId) {
         try {
           const a = await hc.send(new DescribeAffectedAccountsForOrganizationCommand({ eventArn: e.arn, maxResults: 50 }));
           e.affectedAccounts = (a.affectedAccounts || []).length;
+          e.affectedAccountIds = (a.affectedAccounts || []).map(String);
         } catch { /* 单事件失败忽略 */ }
       }));
     } catch { events = []; orgUsed = false; /* 回退单账号 */ }
@@ -164,7 +199,9 @@ export async function getHealthDashboard(accountId) {
     ...accountIssuesAll.slice(0, PER_BUCKET_MAX),
     ...scheduledAll.slice(0, PER_BUCKET_MAX),
   ];
-  const descs = await fetchDescriptions(shown.map((e) => e.arn).filter(Boolean));
+  const descs = orgUsed
+    ? await fetchOrgDescriptions(shown.map((e) => ({ arn: e.arn, account: e.account })))
+    : await fetchDescriptions(shown.map((e) => e.arn).filter(Boolean));
   const withDesc = (e) => ({ ...e, description: (descs[e.arn] || "").slice(0, 800) });
 
   const bucket = (all) => ({
@@ -206,14 +243,41 @@ export async function getHealthOpenIssueCount() {
  * 返回 { available, arn, service, eventTypeCode, category, region, statusCode,
  *        startTime, endTime, lastUpdatedTime, description, affectedEntities:[{value,status,region,lastUpdatedTime}] }。
  */
-export async function getHealthEventDetail(arn) {
-  hc = health; // 事件详情恒为部署账号视角（详情按 ARN 查，转发事件的 ARN 属于源账号 —— 成员账号事件详情走推送时已带的摘要）
+export async function getHealthEventDetail(arn, accountId = "", { deploymentAccountId = "" } = {}) {
+  hc = health; // 请求级重置
   if (!arn) return { available: false, reason: "missing_arn" };
+  /* 🔴 按**事件所属账号**取详情（2026-11-05 审查 A-1）。以前恒用部署账号凭证：成员账号视角下
+   *    「显示完整通知 / 深入调查」一律 subscription_required / not_found（现网 698 无计划、677 有）。
+   *    更糟的一种：Health event ARN 不按账号唯一，部署账号也收到同一 ARN 时会返回**部署账号的**
+   *    受影响资源 —— 不报错，内容却是错账号的。
+   *    · 成员账号且拿得到跨账号凭证 → 用它的凭证查（与看板列表同一个身份）；
+   *    · 拿不到凭证（没接入）但部署在组织管理账号 → `*ForOrganization` + `awsAccountId`；
+   *    · 空 / 部署账号 → 部署账号凭证（与改动前相同）。 */
+  const acct = String(accountId || "").trim();
+  const member = acct && acct !== String(deploymentAccountId || "").trim();
+  let orgFor = "";
+  if (member) {
+    try {
+      const creds = await credsFor(acct);
+      if (creds) hc = healthFor(creds);
+    } catch {
+      if ((process.env.ORGANIZATION_ID || "").trim()) orgFor = acct;
+      else return { available: false, reason: "cross_account_unavailable" };
+    }
+  }
   try {
     const [detailResp, entResp] = await Promise.all([
-      hc.send(new DescribeEventDetailsCommand({ eventArns: [arn] })),
+      orgFor
+        ? hc.send(new DescribeEventDetailsForOrganizationCommand({
+          organizationEventDetailFilters: [{ eventArn: arn, awsAccountId: orgFor }] }))
+        : hc.send(new DescribeEventDetailsCommand({ eventArns: [arn] })),
       // 受影响资源可能很多 —— 只取前 100 个,超出前端提示去控制台。
-      hc.send(new DescribeAffectedEntitiesCommand({ filter: { eventArns: [arn] }, maxResults: 100 }))
+      (orgFor
+        // `organizationEntityAccountFilters`：SDK 把 `organizationEntityFilters` 标成 @deprecated，
+        // 推荐用这个（同样是 eventArn + awsAccountId，另可带 statusCodes）。
+        ? hc.send(new DescribeAffectedEntitiesForOrganizationCommand({
+          organizationEntityAccountFilters: [{ eventArn: arn, awsAccountId: orgFor }], maxResults: 100 }))
+        : hc.send(new DescribeAffectedEntitiesCommand({ filter: { eventArns: [arn] }, maxResults: 100 })))
         .catch(() => ({ entities: [] })),
     ]);
     const d = (detailResp.successfulSet || [])[0];

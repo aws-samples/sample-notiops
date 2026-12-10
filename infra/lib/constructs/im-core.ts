@@ -246,6 +246,14 @@ export interface ImCoreProps {
   devopsAgentSpaceId?: string;
   /** 群/频道允许清单，逗号分隔。留空 = 不限制。 */
   allowedChatIds: string;
+  /**
+   * 安全日报表名（`notiops-security`，NotiOpsBackendStack 建）。给了 → worker 认安全日报命令
+   * （`@NotiOps #1201-3 是什么` / `忽略 …` / `确认`，见 `platforms/common/security_hook.py`），
+   * 并多一条**只限这张表**的 item 级读写授权（没有 Scan / Delete）。
+   *
+   * 方式A 不传：一键部署里没有安全日报，env 和授权都不加（golden 不变），命令那条路整个不走。
+   */
+  securityTableName?: string;
   /** 三个函数共用的代码。 */
   code: lambda.Code;
   /** lark-oapi + slack-sdk + boto3（manylinux2014_x86_64）。 */
@@ -363,6 +371,10 @@ export function createImCore(scope: Construct, props: ImCoreProps): ImCoreResult
     //     2026-10-13 现网实测签发 71.7 小时后已 `ExpiredToken`。
     REPORTS_CDN_DOMAIN: props.reportsCdnDomain ?? "",
   };
+  if (props.securityTableName) {
+    // 安全日报命令（见 prop 注释）。没有这个键 = `security_hook.enabled()` 为 False，一次 I/O 都不做。
+    commonEnv.SECURITY_TABLE = props.securityTableName;
+  }
   // 注：AWS_REGION 是 Lambda 运行时保留环境变量，显式设会被 CFN 拒（Fargate 上没这限制）。
 
   // ─── 共用 IAM 角色 ────────────────────────────────────────────────────────
@@ -393,6 +405,18 @@ export function createImCore(scope: Construct, props: ImCoreProps): ImCoreResult
       `arn:aws:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${props.conversationsTableName}/*`,
     ],
   }));
+  if (props.securityTableName) {
+    // 安全日报命令：读编号映射 / 快照 / 设置，写忽略规则、待确认和审计。只到 item 级，
+    // 不给 Scan / DeleteItem / BatchWriteItem；表上没有 GSI，所以也不给 `/index/*`。
+    imRole.addToPrincipalPolicy(new iam.PolicyStatement({
+      sid: "SecurityDigestImCommands",
+      actions: [
+        "dynamodb:GetItem", "dynamodb:BatchGetItem", "dynamodb:Query",
+        "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:ConditionCheckItem",
+      ],
+      resources: [`arn:aws:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${props.securityTableName}`],
+    }));
+  }
 
   // Bedrock —— IM 侧只有**案例路径**还调 LLM（意图抽取/分类）。
   // 三个 kind 都要能跑（bedrock_anthropic / bedrock_converse / bedrock_mantle_responses），

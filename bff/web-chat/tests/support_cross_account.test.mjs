@@ -107,11 +107,13 @@ ok("`_registryRoleArn` 拿不到就 return null",
 // 才试下一个；试完仍是 return null —— 不回落这一条不变。
 ok("AssumeRole 失败也 return null（catch 里不回落）",
   /catch \(e\) \{\s*if \(!isAccessDenied\(e\)\) return null;\s*\}\s*\}\s*return null;/.test(code));
-/* `_localClient` 在代码里只许出现三次：声明、部署账号那一支、
- * `DescribeServices`（服务目录是全局只读数据，与账号无关）。多出来的第四处
- * 极可能就是一次回落。 */
-ok("代码里 `_localClient` 只出现 3 次（声明 / 部署账号分支 / DescribeServices）",
-  (code.match(/_localClient/g) || []).length === 3);
+/* `_localClient` 在代码里只许出现两次：声明、`supportClientFor` 里部署账号那一支。
+ * 多出来的第三处极可能就是一次回落。
+ * 🔴 以前是三次 —— `DescribeServices` 也直接用它，理由是「服务目录与账号无关」。
+ *    目录内容确实无关，但 Support API 的支持计划闸门按**调用方**账号判：部署账号是 Basic、
+ *    目标账号有 Business 时，建案卡被判成「该账号暂不可用」（2026-11-05 现网）。 */
+ok("代码里 `_localClient` 只出现 2 次（声明 / 部署账号分支）",
+  (code.match(/_localClient/g) || []).length === 2);
 
 /* ── ⑦ 所有 Support 调用都走 supportClientFor ──
  *
@@ -120,7 +122,9 @@ ok("代码里 `_localClient` 只出现 3 次（声明 / 部署账号分支 / Des
 ok("`new SupportClient(` 只有 2 处（绕过闸门就会变多）",
   (code.match(/new SupportClient\(/g) || []).length === 2);
 ok("读侧与写侧都取 `await supportClientFor(`",
-  (code.match(/await supportClientFor\(/g) || []).length >= 4);
+  (code.match(/await supportClientFor\(/g) || []).length >= 5);
+ok("服务目录（DescribeServices）也走 supportClientFor（计划闸门按调用方账号判）",
+  /export async function describeServices\([^)]*accountId[^)]*\)[\s\S]{0,900}await supportClientFor\(acct\)[\s\S]{0,400}new DescribeServicesCommand/.test(code));
 
 /* ── ⑧ **生产侧**：CDK 真的把 CONFIG_TABLE 注给了 BFF ──
  *

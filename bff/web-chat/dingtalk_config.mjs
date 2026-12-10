@@ -70,6 +70,16 @@ const APP_KEY_RE = /^[A-Za-z0-9_-]{8,}$/;
 const PUSH_HOST = "oapi.dingtalk.com";
 const PUSH_PATH = "/robot/send";
 
+/** 推送地址合不合规（空串合法）。PUT 与「测试」共用 —— 测试会真的 POST 过去，
+ *  所以表单里还没保存的地址同样要过这道检查（否则「测试」就成了一个能打任意 URL 的代理）。 */
+export function pushUrlAllowed(url) {
+  if (!url) return true;
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  return u.protocol === "https:" && u.hostname === PUSH_HOST && u.pathname === PUSH_PATH;
+}
+const PUSH_URL_ERROR = `Invalid DingTalk push webhook: expected https://${PUSH_HOST}${PUSH_PATH}?access_token=...`;
+
 /**
  * 脱敏：只留后 4 位。
  *
@@ -161,17 +171,10 @@ export async function apiPutDingtalkConfig(body) {
   }
   const existing = (await readSecret()) || {};
   const pushUrl = mergeIfMasked(cfg.push_webhook_url ?? "", existing.webhook_url ?? "");
-  if (pushUrl) {
-    let u;
-    try { u = new URL(pushUrl); } catch { u = null; }
-    if (!u || u.protocol !== "https:" || u.hostname !== PUSH_HOST || u.pathname !== PUSH_PATH) {
-      // 报错里**不回显客户填的 URL** —— 它可能是一个有效凭证，而错误响应会进浏览器
-      // 控制台 / 前端日志。只说要求是什么。
-      return {
-        error: `Invalid DingTalk push webhook: expected https://${PUSH_HOST}${PUSH_PATH}?access_token=...`,
-        status: 400,
-      };
-    }
+  if (!pushUrlAllowed(pushUrl)) {
+    // 报错里**不回显客户填的 URL** —— 它可能是一个有效凭证，而错误响应会进浏览器
+    // 控制台 / 前端日志。只说要求是什么。
+    return { error: PUSH_URL_ERROR, status: 400 };
   }
   const updated = {
     // 先摊开原有内容：`card_template_id`（Tier 2 卡片模板）和 CDK 建 secret 时生成的
@@ -213,11 +216,28 @@ let doFetch = (...a) => fetch(...a);
  */
 export async function apiTestDingtalkSend(body) {
   if (body?.platform !== "dingtalk") return { error: "platform must be 'dingtalk'", status: 400 };
-  const secret = await readSecret();
-  const appKey = String(secret?.app_key || "").trim();
-  const appSecret = String(secret?.app_secret || "").trim();
+  // 🔴 表单里填的优先，没动过的密钥框落回已保存的值（2026-11：原来只读已保存的，必须先保存
+  //    才能测，顺序反了）。`config` 不传 = 老前端，按已保存的测。合并规则与 PUT 一字不差。
+  const secret = (await readSecret()) || {};
+  const form = body?.config && typeof body.config === "object" ? body.config : null;
+  const appKey = String(form ? (form.app_key ?? "") : (secret.app_key || "")).trim();
+  const appSecret = String(form
+    ? mergeIfMasked(String(form.app_secret ?? ""), secret.app_secret ?? "")
+    : (secret.app_secret || "")).trim();
+  const formPushUrl = form
+    ? String(mergeIfMasked(String(form.push_webhook_url ?? ""), secret.webhook_url ?? "")).trim()
+    : String(secret.webhook_url || "").trim();
+  if (appKey && !APP_KEY_RE.test(appKey)) {
+    return {
+      error: `Invalid DingTalk app_key format: ${appKey} (expected at least 8 characters, letters/digits/-/_ only)`,
+      status: 400,
+    };
+  }
+  // ⚠️ 测试会真的 POST 到这个地址 —— 没保存过的值同样要过 PUT 那道白名单检查。
+  if (!pushUrlAllowed(formPushUrl)) return { error: PUSH_URL_ERROR, status: 400 };
   if (!appKey || !appSecret) {
-    return { success: false, message: "DingTalk app_key/app_secret not configured yet" };
+    return { success: false, code: "missing_credentials",
+      message: "Fill in AppKey and AppSecret first (they do not need to be saved before testing)." };
   }
   let token;
   try {
@@ -235,7 +255,7 @@ export async function apiTestDingtalkSend(body) {
   } catch (e) {
     return { success: false, message: `DingTalk credential check failed: ${e?.name || "Error"}` };
   }
-  const pushUrl = String(secret?.webhook_url || "").trim();
+  const pushUrl = formPushUrl;
   if (!pushUrl) {
     return {
       success: true,

@@ -317,5 +317,69 @@ await t("platform 必须是 feishu", async () => {
   assert.equal(r.status, 400);
 });
 
+/* ───────── POST /test：用表单里现在填的值（2026-11，不用先保存）───────── */
+console.log("\nPOST /test — form values");
+const realFetch = globalThis.fetch;
+const fx = { calls: [], tokenCode: 0, sendCode: 0 };
+globalThis.fetch = async (url, init) => {
+  fx.calls.push({ url: String(url), body: JSON.parse(init?.body || "{}") });
+  if (String(url).includes("tenant_access_token")) {
+    return { json: async () => (fx.tokenCode === 0
+      ? { code: 0, tenant_access_token: "t-123" } : { code: fx.tokenCode, msg: "app secret invalid" }) };
+  }
+  return { json: async () => ({ code: fx.sendCode, msg: fx.sendCode ? "bot not in chat" : "ok" }) };
+};
+const sendTest = (config) => mod.apiTestNotificationSend(
+  { platform: "feishu", chat_id: "oc_room1", ...(config ? { config } : {}) });
+async function tf(name, fn) {
+  fx.calls = []; fx.tokenCode = 0; fx.sendCode = 0;
+  await t(name, fn);
+}
+await tf("★★★ 还没保存过（secret 不存在）也能测表单里填的 App ID / App Secret", async () => {
+  state.secret = null;
+  const r = await sendTest({ app_id: "cli_a1b2c3d4", app_secret: "fresh-secret-9999" });
+  assert.equal(r.success, true, r.message);
+  assert.equal(r.code, "sent");
+  assert.deepEqual(fx.calls[0].body, { app_id: "cli_a1b2c3d4", app_secret: "fresh-secret-9999" });
+  assert.equal(state.updates.length + state.creates.length, 0, "测试不许写 secret");
+});
+await tf("没动过的 App Secret（回传脱敏串）落回已保存的值 —— 与保存同一套合并规则", async () => {
+  state.secret = FULL();
+  await sendTest({ app_id: FULL().app_id, app_secret: "****WXYZ" });
+  assert.equal(fx.calls[0].body.app_secret, FULL().app_secret);
+});
+await tf("老前端不带 config → 按已保存的测（向后兼容）", async () => {
+  state.secret = FULL();
+  const r = await sendTest();
+  assert.equal(r.success, true);
+  assert.equal(fx.calls[0].body.app_id, FULL().app_id);
+});
+await tf("没填 → 说「先填，不用先保存」，不调飞书", async () => {
+  state.secret = null;
+  const r = await sendTest({ app_id: "", app_secret: "" });
+  assert.equal(r.success, false);
+  assert.equal(r.code, "missing_credentials");
+  assert.ok(!/not configured yet/i.test(r.message), "旧文案「not configured yet」又回来了");
+  assert.equal(fx.calls.length, 0);
+});
+await tf("App ID 格式不对 → 400，不调飞书", async () => {
+  const r = await sendTest({ app_id: "abc", app_secret: "x".repeat(12) });
+  assert.equal(r.status, 400);
+  assert.equal(fx.calls.length, 0);
+});
+await tf("钥匙错 → bad_credentials，带飞书的错误码（分得清是钥匙错还是群不对）", async () => {
+  fx.tokenCode = 10014;
+  const r = await sendTest({ app_id: "cli_a1b2c3d4", app_secret: "wrong-secret-1" });
+  assert.equal(r.code, "bad_credentials");
+  assert.match(r.message, /10014/);
+  assert.ok(!r.message.includes("wrong-secret-1"), "报错不回显填的钥匙");
+});
+await tf("群不对 → send_failed", async () => {
+  fx.sendCode = 230002;
+  const r = await sendTest({ app_id: "cli_a1b2c3d4", app_secret: "fresh-secret-9999" });
+  assert.equal(r.success, false);
+  assert.equal(r.code, "send_failed");
+});
+globalThis.fetch = realFetch;
 console.log(`\n${fail ? "FAILED" : "PASSED"}: ${pass} ok, ${fail} failed`);
 process.exit(fail ? 1 : 0);

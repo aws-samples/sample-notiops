@@ -10,9 +10,12 @@ import { safeErr } from "./safe_err.mjs";
 
 const _coh = new CostOptimizationHubClient({ region: "us-east-1" });
 
-export async function getPotentialSavings() {
+/** `credentials`：跨 Payer 成员账号自己的凭证（2026-11-05 审查 C-1，见 cost_scope.mjs）——
+ *  读它自己的 COH。不传 = 部署账号（原来的行为）。 */
+export async function getPotentialSavings({ credentials = null } = {}) {
   try {
-    const r = await _coh.send(new ListRecommendationSummariesCommand({ groupBy: "ActionType" }));
+    const coh = credentials ? new CostOptimizationHubClient({ region: "us-east-1", credentials }) : _coh;
+    const r = await coh.send(new ListRecommendationSummariesCommand({ groupBy: "ActionType" }));
     const byAction = (r.items || [])
       .map((it) => ({
         action: it.group || "—",

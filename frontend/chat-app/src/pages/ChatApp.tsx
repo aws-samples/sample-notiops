@@ -480,6 +480,10 @@ export default function ChatApp({ onSignOut }: { onSignOut: () => void }) {
     </select>
   ) : null;
   // chat 会话账号选择器（session topbar 用）：读写**当前会话**的 accountId。
+  // 事件卡带来的账号 → 新会话的 accountId。事件写的是部署账号号时归一成空串（会话里
+  // 部署账号一律用空串表示）；事件没带账号（老数据 / 系统级）才回落到看板账号。
+  const eventAccountOr = (a: string | undefined, fallback: string) =>
+    a ? (a === deployment.accountId ? "" : a) : fallback;
   const headerAcctPicker = acctPickerFor(accountId, (id) => setAccountId(id));
   // dashboard 浏览账号选择器：读写**全局** dashAccountId。
   const dashAcctPicker = acctPickerFor(dashAccountId, (id) => setDashAccountId(id));
@@ -1039,6 +1043,9 @@ export default function ChatApp({ onSignOut }: { onSignOut: () => void }) {
           // 覆盖掉已有值。
           onVia: (via, staropsEmployee) =>
             patchMsgIn(convId, botId, { via, ...(staropsEmployee ? { staropsEmployee } : {}) }),
+          // 这句话点名了别的账号、这一轮改问它（BFF 已核过可见性）：只改这条回复的账号徽标。
+          // 会话的账号选择不动 —— 下一句不点名就回到会话账号（与 IM 同一口径）。
+          onTurnAccount: (acct) => patchMsgIn(convId, botId, { accountId: acct }),
           // 服务端换了模型（本会话记的那个已被管理员下架）：把会话选择和本条署名都纠正过来，
           // 并重拉一次候选集 —— 说明本地目录已过期。不纠正的话用户会一直看到一个再也用不了的名字。
           onModelSubstituted: (info) => {
@@ -1531,11 +1538,14 @@ export default function ChatApp({ onSignOut }: { onSignOut: () => void }) {
             <NotificationsPanel
               // 事件卡的「深入调查」（opts.deep）→ 新会话直接开「深度调查（直连）」，
               // 因为它发的正文就是后端给 DevOps Agent 备好的 dispatch_query。
+              /* 账号取**事件自己的**（opts.account），没有才用看板账号（2026-11-05 审查 A-2：
+                 以前一律看板账号 / 上一个会话的账号，org 视图里成员的事件被派到部署账号）。 */
               onInvestigate={(query, _title, opts) => startFromNotification(query, "investigate", {
-                accountId: dashAccountId,
+                accountId: eventAccountOr(opts?.account, dashAccountId),
                 ...(opts?.deep ? deepDiveTogglesFor("investigate") : {}),
               })}
-              onAsk={(query) => startFromNotification(query, "general")}
+              onAsk={(query, opts) => startFromNotification(query, "general", {
+                accountId: eventAccountOr(opts?.account, dashAccountId) })}
               onLoaded={() => setNotifUnread(0)}
               can={can}
               onOpenConversation={switchTo}
@@ -1563,7 +1573,7 @@ export default function ChatApp({ onSignOut }: { onSignOut: () => void }) {
             </div>
             <FinopsDashboardBrowser data={finopsData ?? undefined} initial={finopsDash}
               can={can} hasCapNode={hasCapNode} accountId={dashAccountId}
-              onAsk={(q) => { setFinopsDash(null); startFromNotification(q, "finops"); }} />
+              onAsk={(q) => { setFinopsDash(null); startFromNotification(q, "finops", { accountId: dashAccountId }); }} />
           </>
         ) : view === "finops" ? (
           <>
@@ -1591,7 +1601,7 @@ export default function ChatApp({ onSignOut }: { onSignOut: () => void }) {
               <div className="title">{t("topic.cases")} · {locale === "en" ? "Dashboards" : "仪表盘"}</div>{dashAcctPickerRight}
             </div>
             <CasesDashboardBrowser data={casesData ?? undefined} initial={casesDash}
-              onAsk={(q) => { setCasesDash(null); startFromNotification(q, "cases"); }} />
+              onAsk={(q) => { setCasesDash(null); startFromNotification(q, "cases", { accountId: dashAccountId }); }} />
           </>
         ) : view === "cases" ? (
           <>
@@ -1650,7 +1660,7 @@ export default function ChatApp({ onSignOut }: { onSignOut: () => void }) {
               accountId={dashAccountId}
               onReload={() => setAlarmData(null)}
               onInvestigate={(q, opts) => startFromNotification(q, "investigate", {
-                accountId: dashAccountId,
+                accountId: eventAccountOr(opts?.account, dashAccountId),
                 ...(opts?.deep ? deepDiveTogglesFor("investigate") : {}),
               })}
               onNotify={(q) => startFromNotification(q, "general", { accountId: dashAccountId })} />
@@ -1845,7 +1855,10 @@ export default function ChatApp({ onSignOut }: { onSignOut: () => void }) {
                           || deployment.accountName
                           || "Management account")
                       : undefined}
-                    accountIsMember={!!m.accountId} />
+                    accountIsMember={!!m.accountId}
+                    /* 没有建案权限就别让客户填完一整张表才被 403（2026-11-05 客户报）。
+                       能力集没加载好 = 不知道 → undefined，照常给表单，后端仍然把关。 */
+                    canCreateCase={capsLoaded ? can("action:cases:create") : undefined} />
                 ))}
                 {/* 上一轮还在服务端跑（待办 #30 第 ②③ 档）。本 tab 正在流式时不显示 —— 那时气泡自己在动。 */}
                 {active.id in turnWait && !busyIds.has(active.id) && (

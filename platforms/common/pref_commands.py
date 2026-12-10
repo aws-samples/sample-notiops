@@ -263,8 +263,16 @@ def account_reply(msg: ImMessage, arg: str, *, platform: str) -> str:
         return i18n.t("account.cleared" if ok else "account.set_failed", msg.locale)
 
     if not im_prefs.is_account_id(a):
-        return (i18n.t("account.unknown", msg.locale, arg=a)
-                + "\n" + i18n.t("account.usage", msg.locale))
+        # 2026-11-05：也认 id 前缀（「677」）和 Web 上登记的账号名（「prod」）——
+        # 七八个账号的部署里没人背得住 12 位号码。匹配不唯一就**不猜**，把候选列出来。
+        hit, matches = im_accounts.lookup(a)
+        if not hit:
+            if len(matches) > 1:
+                return i18n.t("account.ambiguous", msg.locale, arg=a,
+                              accounts=", ".join(f"`{m}`" for m in matches))
+            return (i18n.t("account.unknown", msg.locale, arg=a)
+                    + "\n" + _account_view(msg, where=where))
+        a = hit
 
     # 部署账号自己 = 回默认。**在闸门之前**判：单账号部署里 `/account <部署账号>`
     # 是一句完全合理的话，不该被 `account.locked_refused` 拒掉。

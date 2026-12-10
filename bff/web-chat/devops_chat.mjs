@@ -448,10 +448,14 @@ export function createChatFailText(en, code, { toggleHere = false } = {}) {
  * @param {string} [p.skillVersion]  指定版本（缺省=latest）
  * @param {boolean} [p.toggleHere]   本主题工具条上有没有「DevOps 对话」平铺开关（index.mjs 按主题算好
  *                                   传进来；只决定失败文案里的退路，见 createChatFailText）
+ * @param {boolean} [p.transientSession]  这一轮是**点名了别的账号**临时改问它（index.mjs 逐轮点名，审查 B-2）：
+ *                                   不读、不写、不删这个会话存着的 executionId。会话一行只存一个
+ *                                   （按「会话 + 账号」复用），点名那一轮要是照常写回，就把会话账号原来
+ *                                   那段对话的上下文冲掉了 —— 下一句回到会话账号时账号对不上，只能新开。
  * @param {function} p.emit          (event, data) => void，写一条 SSE
  * @returns {Promise<string>}        落库用的 assistant 正文
  */
-export async function runDevopsChat({ text, locale, accountId, conversationId, skillId, skillVersion, toggleHere = false, emit }) {
+export async function runDevopsChat({ text, locale, accountId, conversationId, skillId, skillVersion, toggleHere = false, transientSession = false, emit }) {
   const en = locale === "en";
   const dv = (zh, enStr) => (en ? enStr : zh);
   const sink = makeSink({ emit });
@@ -522,11 +526,19 @@ export async function runDevopsChat({ text, locale, accountId, conversationId, s
   // 只在 Agent Space 与目标账号都没变时才复用（切账号=切目标环境，必须开新会话）。
   const acct = String(accountId || "");
   let sess = null;
-  try {
-    sess = await getDevopsChatSession(conversationId);
-  } catch (e) {
-    console.warn("[devops-chat] load_session_failed", safeErr(e)); // 读不到就当新会话，不阻断
+  if (!transientSession) {
+    try {
+      sess = await getDevopsChatSession(conversationId);
+    } catch (e) {
+      console.warn("[devops-chat] load_session_failed", safeErr(e)); // 读不到就当新会话，不阻断
+    }
   }
+  // 丢掉会话存着的 executionId（它已经坏了）。点名的临时一轮没用过那一行，**不许**删它。
+  const dropSession = async () => {
+    if (transientSession) return;
+    await clearDevopsChatSession(conversationId)
+      .catch((e) => console.warn("[devops-chat] clear_session_failed", safeErr(e)));
+  };
   let executionId = (sess && sess.agentSpaceId === space && String(sess.accountId || "") === acct)
     ? String(sess.executionId || "") : "";
   const reused = !!executionId;
@@ -537,8 +549,10 @@ export async function runDevopsChat({ text, locale, accountId, conversationId, s
     const r = await client.send(new CreateChatCommand({ agentSpaceId: space, userType: "IAM" }));
     const id = r?.executionId || "";
     if (!id) throw Object.assign(new Error("create_chat_no_execution_id"), { name: "InvalidResponse" });
-    await setDevopsChatSession(conversationId, { executionId: id, agentSpaceId: space, accountId: acct })
-      .catch((e) => console.warn("[devops-chat] save_session_failed", safeErr(e)));
+    if (!transientSession) {
+      await setDevopsChatSession(conversationId, { executionId: id, agentSpaceId: space, accountId: acct })
+        .catch((e) => console.warn("[devops-chat] save_session_failed", safeErr(e)));
+    }
     return id;
   };
 
@@ -607,8 +621,7 @@ export async function runDevopsChat({ text, locale, accountId, conversationId, s
         `\n⚠️ 与 DevOps Agent 的对话失败（${safeErr(e2)}）。请稍后重试。\n`,
         `\n⚠️ The DevOps Agent conversation failed (${safeErr(e2)}). Please retry later.\n`));
       // 旧 execution 已确认不可用 → 删掉会话行，否则下一轮还会复用它。
-      await clearDevopsChatSession(conversationId)
-        .catch((e3) => console.warn("[devops-chat] clear_session_failed", safeErr(e3)));
+      await dropSession();
       finishUsage();
       return sink.reply;
     }
@@ -637,10 +650,12 @@ export async function runDevopsChat({ text, locale, accountId, conversationId, s
     }
     // ⚠️ 这句是**契约**：坏掉的会话已经被丢弃，所以"再问一次"真的有意义。以前这里只报错、
     // 却把坏掉的 executionId 留在会话行里，用户重问一百次得到的是同一个错误。
-    await clearDevopsChatSession(conversationId)
-      .catch((e) => console.warn("[devops-chat] clear_session_failed", safeErr(e)));
-    say(dv("\n\n已丢弃这个会话的对话上下文，**直接再问一次**即可（会从一段新对话开始，不带之前的上下文）。",
-            "\n\nThe stored conversation has been discarded — **just ask again** (it will start a fresh chat without the earlier context)."));
+    await dropSession();
+    say(transientSession
+      ? dv("\n\n这一轮问的是你点名的账号，没动这个会话原来的对话上下文，**直接再问一次**即可。",
+           "\n\nThis turn ran against the account you named and did not touch this conversation's stored context — **just ask again**.")
+      : dv("\n\n已丢弃这个会话的对话上下文，**直接再问一次**即可（会从一段新对话开始，不带之前的上下文）。",
+           "\n\nThe stored conversation has been discarded — **just ask again** (it will start a fresh chat without the earlier context)."));
     if (home) say(dv(`\n\n可到后台查看详情：${home}\n`, `\n\nSee details in the console: ${home}\n`));
   } else if (res.timedOut) {
     say(dv(`\n\n⏳ 本轮等待超过 ${MAX_WAIT_SEC} 秒，先返回已生成的部分。`, `\n\n⏳ This turn exceeded ${MAX_WAIT_SEC}s, returning what was generated so far.`));

@@ -654,14 +654,14 @@ After §2 prerequisites (and §3 IM-app registration only if you want IM), this 
 
 ### 5.1 What setup.sh actually does
 
-1. Dependency check: `node` ≥ 22 / `npm` / `npx cdk` / `aws` / `jq` / `python3` / `uv` (**exits immediately if uv is missing** — otherwise a failed agent deployment silently degrades Web Chat to echo mode; not checked when `SKIP_AGENT=true`). **No container build tool is required at all** since 2026-09-03 (IM refactor M2) — see §2.1
+1. Dependency check: `node` ≥ 22 / `npm` / `npx cdk` / `aws` / `jq` / `python3` / `uv` (**exits immediately if uv is missing** — otherwise a failed agent deployment silently degrades Web Chat to echo mode; not checked when `SKIP_AGENT=true` or `REUSE_AGENT_RUNTIME=true`). **No container build tool is required at all** since 2026-09-03 (IM refactor M2) — see §2.1
 2. Lets you pick a deploy Profile from your local `~/.aws` profile list (or keep the current one)
 3. `aws sts get-caller-identity` to detect the account, prompts you to confirm
 4. Lets you pick a deploy region from 6 options (default `us-east-1`; includes a "custom input" choice)
 5. (Optional) asks whether to deploy PHD event forwarding (default `Y`)
 6. Asks which IM platforms to deploy (`1` Feishu / `2` Slack / `3` DingTalk, multi-select such as `1,3`; `0` skips it — the default on a **first install only**). On a **re-run** the default is to keep the live platforms as-is, so pressing Enter cannot freeze a running bot on old code. **Only sets the `enabledPlatforms` flag — does not collect credentials**
 7. **`[1/4]` Build the frontend** — builds only the Web Chat frontend (`frontend/chat-app`). The old admin console (`frontend/frontend-app`) and the old REST API behind it were retired on 2026-09-04 in this release; the directory no longer exists in the repo and `setup.sh` no longer builds it. This step also copies `config/capabilities.json` / `config/eol-dates.json` into `bff/web-chat/` (the capability manifest's single source of truth lives in `config/`, but the Lambda only packages `bff/web-chat/`) and installs the BFF dependencies (`npm ci --omit=dev`)
-8. **Deploy the Web Chat Agent** — runs `scripts/deploy_agent.sh` to deploy the Strands agent onto AgentCore Runtime and get the Runtime ARN (injected into WebChatStack via `-c agentRuntimeArn`; `SKIP_AGENT=true` skips it and the BFF falls back to echo)
+8. **Deploy the Web Chat Agent** — runs `scripts/deploy_agent.sh` to deploy the Strands agent onto AgentCore Runtime and get the Runtime ARN (injected into WebChatStack via `-c agentRuntimeArn`; `SKIP_AGENT=true` skips it and the BFF falls back to echo; `REUSE_AGENT_RUNTIME=true` keeps the live runtime without repackaging, see §5.2)
 9. **`[2/4]` Install Lambda deps** (boto3 / powertools / jinja2, `--platform manylinux2014_x86_64` for Linux binaries). **If you selected IM**, it also runs `scripts/build_im_layer.sh` to build the IM dependency layer (`lark-oapi` / `slack-sdk` / `boto3`, manylinux wheels too). A failure here **aborts on the spot** rather than skipping quietly — with packages missing from the layer, `ImStack` fails at synth time anyway
 10. CDK bootstrap (if the target account + region isn't bootstrapped yet; reused if already bootstrapped + healthy)
 11. **`[3/4]`** CDK synth → IAM consistency check → **CDK deploy `--all`** (`NotiOpsBackendStack` + **`WebChatStack`**; plus **`ImStack`** if you selected IM). **No image builds at all any more** — `BotStack` is retired (see §0.1)
@@ -678,6 +678,7 @@ Total time: ~10-15 min on first run (mostly CDK deploy + agent deploy; add the s
 | Deploy the PHD cross-account forwarder stack (run on the linked account) | `./setup.sh --phd` |
 | Tear down the PHD stack above | `./setup.sh --phd --remove` |
 | Configure the multi-account allowlist (so the bot can investigate cross-account) | `./setup.sh --multi-account` |
+| Upgrade without rebuilding the agent (operator switch, off by default) | `REUSE_AGENT_RUNTIME=true ./setup.sh` — skips the agent build, the dependency check and `deploy_agent.sh` (no upload of the 100+ MB CodeZip), reads the Runtime ARN from the outputs of the live `AgentCore-NotiOpsWebChat-default` stack and injects it into WebChatStack. If the stack or the output is missing, or the value is not an AgentCore runtime ARN in this account and region, setup **stops** instead of deploying an echo-only Web Chat. Use it only when `agent/`, `agent-build/`, `core/` and `skills/` are unchanged since the last full deployment and the multi-account mode and cost MCP setting are the same; otherwise drop it and do a full deployment |
 
 Common direct-CDK invocations:
 

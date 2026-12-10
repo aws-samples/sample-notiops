@@ -172,19 +172,54 @@ async function tenantToken(appId, appSecret) {
   return j.tenant_access_token;
 }
 
-/** POST /test：向 chat_id 发一条文本测试消息。 */
+/**
+ * 测试要用的那组凭证：**表单里填的优先**，没动过的密钥框（回传脱敏串）落回已保存的值。
+ *
+ * 🔴 2026-11 客户实测：填完 App ID / App Secret 直接点「测试」，回「not configured yet」——
+ *    这里原来只读 Secrets Manager，于是必须先保存才能测。客户要的顺序是「测通了再保存」，
+ *    否则存进去的就是没验过的值。与 `member_accounts.mjs::testDaConnection` 的 probe 同一个思路。
+ *
+ * ⚠️ `config` 不传 = 老前端，按已保存的测（向后兼容）。
+ * ⚠️ 合并规则与 PUT 一字不差（`mergeIfMasked`），所以「测的」就是「点保存会存的」。
+ */
+export function effectiveTestCreds(config, saved) {
+  const s = saved || {};
+  if (!config || typeof config !== "object") {
+    return { appId: String(s.app_id || "").trim(), appSecret: String(s.app_secret || "").trim() };
+  }
+  return {
+    appId: String(config.app_id ?? "").trim(),
+    appSecret: String(mergeIfMasked(String(config.app_secret ?? ""), s.app_secret ?? "")).trim(),
+  };
+}
+
+/** POST /test：用表单里的凭证（没动过的落回已保存的）向 chat_id 发一条文本测试消息。 */
 export async function apiTestNotificationSend(body) {
-  const chatId = body?.chat_id;
+  const chatId = String(body?.chat_id || "").trim();
   if (body?.platform !== "feishu") return { error: "platform must be 'feishu'", status: 400 };
   if (!chatId || !CHAT_ID_RE.test(chatId)) {
     return { error: `Invalid Feishu chat_id format: ${chatId || "(empty)"} (should start with oc_)`, status: 400 };
   }
-  const secret = await readSecret();
-  if (!secret || !secret.app_id || !secret.app_secret) {
-    return { success: false, message: "Feishu app_id/app_secret not configured yet" };
+  const { appId, appSecret } = effectiveTestCreds(body?.config, await readSecret());
+  if (appId && !APP_ID_RE.test(appId)) {
+    return { error: `Invalid Feishu app_id format: ${appId} (should start with cli_)`, status: 400 };
+  }
+  if (!appId || !appSecret) {
+    return { success: false, code: "missing_credentials",
+      message: "Fill in App ID and App Secret first (they do not need to be saved before testing)." };
+  }
+  let token;
+  try {
+    token = await tenantToken(appId, appSecret);
+  } catch (e) {
+    // tenantToken 的报错只含飞书返回的 code / msg，不含凭证本身 —— 可以给人看。
+    // 🔴 原来这里与发送失败共用一个 catch，只回 `Error/Error`，客户分不清是钥匙错还是群不对。
+    const m = /^get tenant_access_token failed: (.*)$/.exec(String(e?.message || ""));
+    if (!m) return { success: false, code: "send_failed", message: `Failed to reach Feishu: ${safeErr(e)}` };
+    return { success: false, code: "bad_credentials",
+      message: `Feishu rejected the App ID / App Secret: ${m[1].trim()}` };
   }
   try {
-    const token = await tenantToken(secret.app_id, secret.app_secret);
     const r = await fetch(`${FEISHU_API}/im/v1/messages?receive_id_type=chat_id`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
@@ -195,11 +230,18 @@ export async function apiTestNotificationSend(body) {
       }),
     });
     const j = await r.json();
-    if (j.code === 0) return { success: true, message: "Test message sent successfully" };
-    return { success: false, message: `Feishu API error: code=${j.code} ${j.msg || ""}` };
+    // ⚠️ 只说测到了什么：App ID / App Secret 有效、机器人在这个群里。Encrypt Key /
+    //    Verification Token 没有任何 API 能验，飞书只在保存「请求地址」时才用到它们 ——
+    //    原来写「the notification config is correct」等于替那两把钥匙也打了包票。
+    if (j.code === 0) {
+      return { success: true, code: "sent",
+        message: "Test message sent. App ID / App Secret are valid and the bot is in this chat. "
+          + "Encrypt Key / Verification Token are only checked by Feishu when you save the request URL there." };
+    }
+    return { success: false, code: "send_failed", message: `Feishu API error: code=${j.code} ${j.msg || ""}` };
   } catch (e) {
     // 这段 message 会原样显示在「测试通知」的结果里。fetch 的异常 message 可能带完整
     // 请求 URL（webhook 本身就是凭证），所以只回异常名。
-    return { success: false, message: `Failed to send test message: ${safeErr(e)}` };
+    return { success: false, code: "send_failed", message: `Failed to send test message: ${safeErr(e)}` };
   }
 }

@@ -318,37 +318,22 @@ describe("高负载：表格 + 结论先行抽屉（2026-10，与闲置页对齐
     expect(plus.getAttribute("title")).toMatch(/CPU/);
   });
 
-  it("★★★ 每一行是固定的单行高度", async () => {
+  it("★★★ 每一行两行字、最小高度一致（2026-11：第二行是服务 · 区域 / 阈值 · 哪天的值）", async () => {
     await renderHigh([HIGH, OTHER], 2);
     for (const r of document.querySelectorAll<HTMLElement>("[data-finding-id]")) {
-      expect(r.style.height).toBe("56px");
+      expect(r.style.minHeight).toBe("62px");
     }
   });
-
-  it("★★★ KPI 按台计：台数 / 条数 / 新增 / 严重度分布 / AI 确有劣化", async () => {
+  it("★★★ 页头按台计；分类词与「N 条发现」不再出现（2026-11）", async () => {
     await renderHigh([HIGH, CONN, OTHER], 2);
-    expect(screen.getByText(/3 条发现/)).toBeTruthy();
-    expect(screen.getByText(/1 台新增/)).toBeTruthy();
-    // insp-pg 的主行（连接数）判读是「预期行为」→ 确有劣化 0 台；OTHER 缺判读
-    expect(screen.getByText("台确有劣化").parentElement!.textContent).toMatch(/^0/);
-    expect(screen.getByText(/预期行为 1/)).toBeTruthy();
-    expect(screen.getByText(/缺判读 1/)).toBeTruthy();
-    // 旧版那四个可点的严重度大按钮不在了
+    expect(document.querySelector('[data-stat="open"]')!.textContent).toMatch(/^2/);
+    expect(screen.queryByText(/条发现/)).toBeNull();
+    expect(screen.queryByText(/确有劣化|预期行为|缺判读/),
+      "又在替客户下定义 —— AI 的原话在「AI 建议」一列").toBeNull();
+    expect(screen.queryByText(/长期高位|缓解中/)).toBeNull();
     expect(document.querySelector('button[name="sev_MEDIUM"]'),
-      "数是 0 的档位也画出来了 —— 只列有数的").toBeNull();
+      "严重度大按钮又回来了").toBeNull();
   });
-
-  it("★★★ 严重度筛选按**行**（每台最严重的那条），计数与表格行数一致", async () => {
-    await renderHigh([HIGH, CONN, OTHER], 2);
-    const high = document.querySelector<HTMLButtonElement>('button[name="sev_HIGH"]')!;
-    expect(high.textContent).toMatch(/高\s*1/);
-    fireEvent.click(high);
-    // insp-pg 最严重的是紧急 —— 它不该以「CPU 那条」的身份出现在「高」里
-    await waitFor(() => expect(document.querySelectorAll("[data-finding-id]").length).toBe(1));
-    expect(screen.queryByText("insp-pg")).toBeNull();
-    expect(screen.getByText("insp-valkey-001")).toBeTruthy();
-  });
-
   it("★★★ 抽屉：实测值 vs 阈值在顶部，一句结论，AI 结论卡含严重度意见", async () => {
     vi.mocked(api.getInspectionFinding).mockResolvedValue({
       ok: true, da_updated_at: 1788223019,

@@ -34,7 +34,11 @@ function STR(zh: boolean) {
     // 数据源缺席/故障时的唯一文案：说清是「哪一层」不可用 + **还能怎么问到答案**
     // （对话里问成本会自动降级到 Cost Explorer 口径）。不要只丢一个错误码给客户。
     srcNotice: (reason: string) =>
-      reason === "not-configured"
+      reason === "visibility_restricted"
+        ? (zh
+          ? "客户 CUR 明细是全组织（payer）口径、按账号拆分的成本，而你的账号可见范围受限，所以这里不显示。需要的话请管理员在「更多 → 管理 → 账户」调整可见性。"
+          : "The customer-CUR sheets are organisation-wide (payer) and broken down by account, and your account visibility is restricted, so they are not shown. Ask an administrator to adjust your visibility under More → Admin → Accounts.")
+        : reason === "not-configured"
         ? (zh
           ? "本部署没有接入客户 CUR 数据源，因此没有行级明细看板。成本问题可以直接在对话里问我 —— 会用 Cost Explorer 口径回答。"
           : "This deployment has no customer-CUR data source, so the line-item sheets are unavailable. You can still ask cost questions in chat — they are answered from Cost Explorer.")

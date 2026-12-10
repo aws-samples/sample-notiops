@@ -62,6 +62,10 @@ class ImMessage:
     quoted_message_id: str = ""
     quoted_text: str = ""
     quoted_author: str = ""
+    #: True = 这一轮的 `account_id` 来自用户**在这句话里点名**的账号（不是会话的
+    #: `/account` 设置），由 `router.apply_mentioned_account` 置上。落款据此加一句
+    #: 「只这一轮」，免得客户以为整个群已经切过去了。
+    account_from_mention: bool = False
 
 
 @dataclass(frozen=True)

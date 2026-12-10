@@ -1834,6 +1834,8 @@ notiops/
 ├── lambda_inspection_reconciler/      # inspection reconciliation (hourly: verdict terminal state + coverage gaps)
 ├── lambda_inspection_push/            # inspection result push (Rule every 15 min, window decided in code)
 ├── inspection/                        # inspection domain logic (pipeline / domain / adapters / skills)
+├── security_digest/                   # security digest domain (read-only GuardDuty / Inspector pull from the delegated admin, digest, IM commands, ignore list)
+├── lambda_security_digest/            # security digest Lambda (collect hourly / tick every 15 min / detect / send / preview)
 ├── agent/                             # hand-written reference skeleton (Strands), **not deployed**;
 │                                      #   it has diverged from the one below (main.py: 438 vs 3,318 lines, measured 2026-10) —
 │                                      #   read agent-build/ for what production actually runs
@@ -1851,7 +1853,8 @@ notiops/
 │   │   ├── quick_ack.py               # 👀 reaction right after the question (never raises)
 │   │   ├── live_card.py               # self-refreshing progress-card abstraction
 │   │   ├── lambda_progress.py         # ★ notiops-im-progress entry (scans imtask# rows)
-│   │   └── long_answer.py             # overflow answers → HTML report (no truncation)
+│   │   ├── long_answer.py             # overflow answers → HTML report (no truncation)
+│   │   └── security_hook.py           # entry for security digest IM commands / card buttons (before the NL router; unmatched messages pass through)
 │   ├── feishu/
 │   │   ├── lambda_ingress.py          # ★ webhook entry: verify + de-dup + async hand-off
 │   │   ├── lambda_worker.py           # ★ actual message / card-callback handling

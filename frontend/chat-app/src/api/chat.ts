@@ -77,6 +77,9 @@ export interface StreamCallbacks {
   // 来源，见 types.ts::ChatMessage.via。
   // 第二个参数只有 STAROps 那条路径会给：**这一轮**回答的数字员工 ID，页脚要显示它的值。
   onVia?: (via: string, staropsEmployee?: string) => void;
+  // 这句话点名了另一个可见账号，BFF 把**这一轮**改问它（2026-11-05 多账号审查 B-2）。
+  // `accountId` 空串 = 部署账号。只改这条回复的账号徽标，不改会话的账号选择。
+  onTurnAccount?: (accountId: string) => void;
   // 服务端把本轮模型换掉了（客户端点的那个已不在管理员启用集内）。
   // 静默替换会让用户以为自己还在用原来的模型，所以必须回传并纠正选择器。
   onModelSubstituted?: (info: { requested?: string; effective?: string; reason?: string }) => void;
@@ -462,11 +465,18 @@ export async function fetchModels(surface = "webchat"): Promise<{
 export interface SupportServiceCat { code: string; name: string }
 export interface SupportService { code: string; name: string; categories: SupportServiceCat[] }
 export interface SupportServicesResult { services: SupportService[]; unavailable?: string }
-export async function getSupportServices(language = "en"): Promise<SupportServicesResult> {
+/**
+ * `accountId` = 建案卡上当前选中的账号（空 = 部署账号）。**必须带上**（2026-11-05）：
+ * Support API 的支持计划闸门按调用方账号判，用部署账号去拉目录时，部署账号没有计划就会
+ * 整张卡被判成「该账号暂不可用」，哪怕目标账号是 Enterprise。
+ */
+export async function getSupportServices(language = "en", accountId = ""): Promise<SupportServicesResult> {
   const s = await signedClient();
   if (!s) return { services: [] };
   try {
-    const r = await s.aws.fetch(`${s.base}/support/services?language=${encodeURIComponent(language)}`, { headers: { "x-notiops-id-token": s.idToken } });
+    const qs = `language=${encodeURIComponent(language)}`
+      + (accountId ? `&account=${encodeURIComponent(accountId)}` : "");
+    const r = await s.aws.fetch(`${s.base}/support/services?${qs}`, { headers: { "x-notiops-id-token": s.idToken } });
     if (!r.ok) return { services: [] };
     const j = await r.json();
     // BFF 用 200 + {ok:false, code} 表达"能问但答不了"（见 support.mjs 的 wrapErr）。
@@ -553,7 +563,8 @@ export async function setPinnedApi(conversationId: string, pinned: boolean): Pro
   } catch { /* ignore */ }
 }
 
-function routeEvent(event: string, data: any, cb: StreamCallbacks) {
+/** SSE 事件 → 回调。导出只为单测（`api/chat.routeEvent.test.ts`）。 */
+export function routeEvent(event: string, data: any, cb: StreamCallbacks) {
   switch (event) {
     case "token":
       cb.onToken?.(typeof data === "string" ? data : data?.delta ?? "");
@@ -578,6 +589,9 @@ function routeEvent(event: string, data: any, cb: StreamCallbacks) {
       break;
     case "model_substituted":
       cb.onModelSubstituted?.(data ?? {});
+      break;
+    case "turn_account":
+      if (data && typeof data.account_id === "string") cb.onTurnAccount?.(data.account_id);
       break;
     case "sources":
       cb.onSources?.(data?.sources ?? []);

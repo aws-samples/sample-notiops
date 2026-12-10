@@ -27,6 +27,7 @@ import { invokeInsight } from "./insight_llm.mjs";
 import { getPotentialSavings } from "./potential_savings.mjs";
 import { getCostExplorerDashboard, currentPayerAccountId, setAccountScope, listCostAllocationTagKeys, listCostAllocationTagValues, getCostByTag } from "./cost_explorer.mjs";
 import { findPayerAccount, getAssumedCredentialsForAccount } from "./devops_agent_accounts.mjs";
+import { costScopeFor } from "./cost_scope.mjs";
 
 const CONFIG_TABLE = process.env.CONFIG_TABLE || "notiops-config";
 const ATHENA_RESULTS_BUCKET = process.env.ATHENA_RESULTS_BUCKET || "";
@@ -119,10 +120,14 @@ async function _accountId() {
  * 返回账号下全部 Budget 的预算 vs 实际支出 + AWS 侧月末预测。
  * 无 Budget / 无权限 → { available:false }，前端优雅降级（不展示该卡片或提示"未配置预算"）。
  */
-export async function getBudgetAlerts() {
+export async function getBudgetAlerts({ credentials = null, accountId: memberId = "" } = {}) {
   try {
-    const accountId = await _budgetsAccountId();
-    const r = await (await _getBudgetsClient()).send(new DescribeBudgetsCommand({ AccountId: accountId, MaxResults: 100 }));
+    // 跨 Payer 成员（2026-11-05 审查 C-1）：用它自己的凭证读它自己的预算。
+    const accountId = credentials && memberId ? memberId : await _budgetsAccountId();
+    const client = credentials && memberId
+      ? new BudgetsClient({ region: "us-east-1", credentials })
+      : await _getBudgetsClient();
+    const r = await client.send(new DescribeBudgetsCommand({ AccountId: accountId, MaxResults: 100 }));
     const budgetsList = (r.Budgets || []).map((b) => {
       const limit = Number(b.BudgetLimit?.Amount || 0);
       const actual = Number(b.CalculatedSpend?.ActualSpend?.Amount || 0);
@@ -588,9 +593,18 @@ Return ONLY the JSON object, no markdown, no prose.`;
   }
 }
 
+/** 设好这一次请求的成本账号范围（CE 用哪个凭证 + LINKED_ACCOUNT 过滤），返回 `costScopeFor` 的结论。
+ *  四个入口（看板 / 标签键 / 标签值 / 按标签查成本）都走这里，免得一处修了另一处还是 0。 */
+async function _applyScope(accountId) {
+  let scope = { accountId: String(accountId || ""), source: "payer", credentials: null };
+  try { scope = await costScopeFor(accountId || ""); } catch { /* 判断不了 → 原来的 payer 视角 */ }
+  setAccountScope(accountId || "", { credentials: scope.credentials });
+  return scope;
+}
+
 /** 列出已激活的成本分配标签键（+ 当前生效账号，供前端标注口径）。 */
 export async function getTagKeys(accountId) {
-  setAccountScope(accountId || "");
+  await _applyScope(accountId);
   try {
     const { tagKeys } = await listCostAllocationTagKeys();
     const costDataSourceAccountId = currentPayerAccountId() || (await _accountId());
@@ -602,7 +616,7 @@ export async function getTagKeys(accountId) {
 
 /** 列出某标签键的可选值（前端二级下拉）。 */
 export async function getTagValues(accountId, tagKey) {
-  setAccountScope(accountId || "");
+  await _applyScope(accountId);
   try {
     const r = await listCostAllocationTagValues(tagKey);
     return { available: true, ...r };
@@ -615,7 +629,7 @@ export async function getTagValues(accountId, tagKey) {
 export async function getTagCost(accountId, tagKey, tagValue) {
   const key = String(tagKey || "").trim();
   if (!key) return { available: false, reason: "missing_tag_key" };
-  setAccountScope(accountId || "");
+  await _applyScope(accountId);
   const valNorm = tagValue == null ? "__ALL__" : (tagValue === "" ? "__UNTAGGED__" : String(tagValue));
   try {
     const acct = currentPayerAccountId() || (await _accountId());
@@ -645,9 +659,12 @@ export async function getFinopsDashboard(accountId, { visible = null } = {}) {
   // 多账号：payer 视角天然含全组织；选中成员账号 → CE 查询按 LINKED_ACCOUNT 过滤。
   // budgets / COH savings / DevOps Agent credit / EDP 承诺 等板块无该过滤维度，保持组织级，
   // orgOnlySections 告知前端如实标注口径。
-  setAccountScope(accountId || "");
+  // 跨 Payer 成员（不在 payer 组织里）改用成员自己的凭证读它自己的 CE / 预算 / COH（审查 C-1）。
+  const scope = await _applyScope(accountId);
+  const own = scope.source === "member" ? { credentials: scope.credentials, accountId: scope.accountId } : {};
   const [budgetAlerts, curStatus, costExplorer, potentialSavings, dailyAnomaly] = await Promise.all([
-    getBudgetAlerts(), getCurAthenaStatus(), getCostExplorerDashboard(), getPotentialSavings(),
+    getBudgetAlerts(own), getCurAthenaStatus(), getCostExplorerDashboard(),
+    getPotentialSavings(own.credentials ? { credentials: own.credentials } : {}),
     // 每日多因子异常扫描（lambda5 产数）。与 costExplorer.anomalies 是两套
     // 引擎（见 daily_anomaly.mjs 头注释），并排展示不合并。
     // ⚠️ `visible` 从路由层传进来 —— 行上带 account_id，org 视图不过滤
@@ -666,8 +683,17 @@ export async function getFinopsDashboard(accountId, { visible = null } = {}) {
     budgetAlerts, curStatus, devOpsAgentCost, costExplorer, potentialSavings, costDataSourceAccountId,
     dailyAnomaly,
     accountScope: String(accountId || ""),
+    // `member` = 数据来自成员自己的账单（跨 Payer）；`payer` = 来自 payer / 部署账号的账单。
+    // `costScopeUnreachable`：成员不在 payer 组织里、又拿不到它的凭证 —— 下面的成本数
+    // 多半是 0，前端必须说清楚，而不是端出一个 0。
+    costScopeSource: scope.source,
+    ...(scope.memberUnreachable ? { costScopeUnreachable: true } : {}),
     // ⚠️ `dailyAnomaly` 不在 orgOnlySections：它的行带 account_id，
     //    选中成员账号时按账号过滤，是真的账号级口径。
-    orgOnlySections: ["budgetAlerts", "potentialSavings", "devOpsAgentCost", "anomalies", "coverage"],
+    // 成员自己的凭证读出来的预算 / 节省 / 异常 / 覆盖率就是它自己的；只有 DevOps Agent 费用
+    // （部署账号 CUR 里的）仍是部署侧口径。
+    orgOnlySections: scope.source === "member"
+      ? ["devOpsAgentCost"]
+      : ["budgetAlerts", "potentialSavings", "devOpsAgentCost", "anomalies", "coverage"],
   };
 }

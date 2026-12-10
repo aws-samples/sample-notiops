@@ -564,26 +564,41 @@ export async function executeAction(action) {
   }
 }
 
-// 服务目录缓存（进程内）：AWS Support 服务/类别目录很大且几乎不变，按 language 缓存
-// 避免每次开卡都拉一遍。缺省 language=en（服务/类别 code 与语言无关，label 才有）。
-const _svcCache = new Map(); // language -> {ts, services:[{code,name,categories:[{code,name}]}]}
+// 服务目录缓存（进程内）：AWS Support 服务/类别目录很大且几乎不变，按「账号 + language」
+// 缓存，避免每次开卡都拉一遍。缺省 language=en（服务/类别 code 与语言无关，label 才有）。
+// 键里带账号，见下面 describeServices 的说明：缓存命中也是一次"这个账号能调 Support API"的结论。
+const _svcCache = new Map(); // `${account|_deploy}|${language}` -> {ts, services:[...]}
 const _SVC_TTL_MS = 6 * 3600 * 1000;
 
 /** 创建案例卡片的**服务/类别下拉数据源**：describe-services 全量目录。
- *  仅读、按 language 缓存。计划不足/失败 → {ok:false,...}，前端可回退让客户手填 serviceCode。 */
-export async function describeServices(language = "en") {
+ *  仅读、按「账号 + language」缓存。计划不足/失败 → {ok:false,...}。
+ *
+ *  🔴 必须用**目标账号**的凭证调（2026-11-05 698 现网 + 客户同时报）：目录内容确实与账号
+ *     无关，但 Support API 的**支持计划闸门是按调用方账号判的**。以前这里写死部署账号的
+ *     `_localClient`，于是部署账号是 Basic（常见：NotiOps 装在管理 / 工具账号里）而目标账号
+ *     有 Business 时，这一步必然 SubscriptionRequiredException，前端把它当成"目标账号没有
+ *     支持计划"，整张建案卡换成「该账号暂不可用」—— 而 agent 弹卡前对目标账号的探针是通的。
+ *     拿不到跨账号凭证 → cross_account_unavailable，**不**回落部署账号（那会把部署账号的
+ *     计划结论安到目标账号头上，正是这次的 bug）。 */
+export async function describeServices(language = "en", accountId = "") {
   const lang = (language || "en").toString();
-  const hit = _svcCache.get(lang);
+  const raw = (accountId || "").toString().trim();
+  const deploy = await deployAccountId();
+  const acct = raw && raw !== deploy ? raw : "";   // "" = 部署账号
+  const key = `${acct || "_deploy"}|${lang}`;
+  const hit = _svcCache.get(key);
   if (hit && Date.now() - hit.ts < _SVC_TTL_MS) return { ok: true, services: hit.services, cached: true };
+  const cli = await supportClientFor(acct);
+  if (!cli) return { ok: false, code: "cross_account_unavailable",
+                     message: "无法访问目标 AWS 账号（未注册/角色未部署/单账号锁定）。" };
   try {
-    // Support API 是全局服务，用部署账号本地凭证即可（服务目录与目标账号无关）。
-    const out = await _localClient.send(new DescribeServicesCommand({ language: lang }));
+    const out = await cli.send(new DescribeServicesCommand({ language: lang }));
     const services = (out.services || []).map((s) => ({
       code: s.code,
       name: s.name,
       categories: (s.categories || []).map((c) => ({ code: c.code, name: c.name })),
     })).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-    _svcCache.set(lang, { ts: Date.now(), services });
+    _svcCache.set(key, { ts: Date.now(), services });
     return { ok: true, services };
   } catch (e) {
     return wrapErr(e);

@@ -621,14 +621,14 @@ IM 侧的 `enabledPlatforms` / `imAllowedChatIds` 见 §11.1 的 `ImStack` conte
 
 ### 5.1 setup.sh 都做了什么
 
-1. 依赖检查:`node` ≥ 22 / `npm` / `npx cdk` / `aws` / `jq` / `python3` / `uv`(**缺 uv 直接退出** —— 否则 agent 部署失败会让 Web Chat 静默退化成回显;`SKIP_AGENT=true` 时不检查)。**已经完全不需要容器构建工具** —— 2026-09-03(IM 重构 M2)起 `finch` / `docker` 都不再是前置条件,见 §2.1
+1. 依赖检查:`node` ≥ 22 / `npm` / `npx cdk` / `aws` / `jq` / `python3` / `uv`(**缺 uv 直接退出** —— 否则 agent 部署失败会让 Web Chat 静默退化成回显;`SKIP_AGENT=true` 或 `REUSE_AGENT_RUNTIME=true` 时不检查)。**已经完全不需要容器构建工具** —— 2026-09-03(IM 重构 M2)起 `finch` / `docker` 都不再是前置条件,见 §2.1
 2. 让你从本地 `~/.aws` profile 列表选部署 Profile(或保持当前)
 3. 调 `aws sts get-caller-identity` 检测账号,要你确认
 4. 让你从 6 个选项里选 deploy region(默认 `us-east-1`;含"自定义输入")
 5. (可选)问是否部署 PHD 事件转发功能(默认 `Y`)
 6. 让你选要部署哪些 IM 平台(`1` 飞书 / `2` Slack / `3` 钉钉,可多选如 `1,3`;`0` 暂不部署 —— **仅首装**时是默认值)。**重跑**时默认 = 原样保留现网已启用的平台,回车不会让正在跑的 bot 停更在旧代码上。**只设 `enabledPlatforms` 开关,不采集凭据**
 7. **`[1/4]` 构建前端** —— 只构建 Web Chat 前端(`frontend/chat-app`)。老 admin 控制台(`frontend/frontend-app`)连同它背后的老 REST API 已于 2026-09-04 随本版退役,目录在仓库里已不存在,`setup.sh` 不再构建它。这一步还会把 `config/capabilities.json` / `config/eol-dates.json` 复制进 `bff/web-chat/`(能力清单单一真源在 `config/`,而 Lambda 只打包 `bff/web-chat/`)并装 BFF 依赖(`npm ci --omit=dev`)
-8. **部署 Web Chat Agent** —— 跑 `scripts/deploy_agent.sh`,把 Strands agent 部署到 AgentCore Runtime,拿到 Runtime ARN(经 `-c agentRuntimeArn` 注入 WebChatStack;`SKIP_AGENT=true` 可跳过,BFF 回退 echo)
+8. **部署 Web Chat Agent** —— 跑 `scripts/deploy_agent.sh`,把 Strands agent 部署到 AgentCore Runtime,拿到 Runtime ARN(经 `-c agentRuntimeArn` 注入 WebChatStack;`SKIP_AGENT=true` 可跳过,BFF 回退 echo;`REUSE_AGENT_RUNTIME=true` 沿用现网 runtime、不重新打包,见 §5.2)
 9. **`[2/4]` 安装 Lambda 依赖**(boto3 / powertools / jinja2,`--platform manylinux2014_x86_64` 装 Linux 二进制)。**选了 IM 时**还会跑 `scripts/build_im_layer.sh` 构建 IM 依赖 Layer(`lark-oapi` / `slack-sdk` / `boto3`,同样是 manylinux 轮子);这一步失败会**当场中断**而不是静默跳过 —— Layer 里缺包时 `ImStack` synth 就直接报错
 10. CDK bootstrap(如果该账号 + region 还没 bootstrap 过;已 bootstrap 且健康则复用)
 11. **`[3/4]`** CDK synth → IAM 一致性检查 → **CDK deploy `--all`**(`NotiOpsBackendStack` + **`WebChatStack`**;选了 IM 时再加 **`ImStack`**)。**不再有任何镜像 build** —— `BotStack` 已退役(见 §0.1)
@@ -645,6 +645,7 @@ IM 侧的 `enabledPlatforms` / `imAllowedChatIds` 见 §11.1 的 `ImStack` conte
 | 部署 PHD 跨账号转发 stack(linked account 上跑) | `./setup.sh --phd` |
 | 删除上面的 PHD stack | `./setup.sh --phd --remove` |
 | 配置多账号允许清单(让 bot 跨账号调查) | `./setup.sh --multi-account` |
+| 升级时不重建 agent(运维开关,默认关) | `REUSE_AGENT_RUNTIME=true ./setup.sh` —— 跳过 agent 构建、依赖校验和 `deploy_agent.sh`(省掉上百 MB 的 CodeZip 上传),Runtime ARN 从现网 `AgentCore-NotiOpsWebChat-default` 栈的输出读,再注入 WebChatStack。栈或输出不存在、或值不是本账号本区域的 AgentCore runtime ARN 时**直接退出**,不会带着空 ARN 部署成「只回显」。只在 `agent/`、`agent-build/`、`core/`、`skills/` 自上次完整部署以来都没改,多账号模式和成本 MCP 设置也没变时用;否则去掉它,做一次完整部署 |
 
 直接用 CDK 命令的常用场景:
 

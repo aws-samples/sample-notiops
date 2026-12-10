@@ -309,10 +309,10 @@ describe("陈旧证据标注（chronic 保留上一轮数字）", () => {
     vi.mocked(api.getInspectionFindings).mockResolvedValue(d);
     vi.mocked(api.getInspectionOverview).mockResolvedValue(OVERVIEW);
     render(<InspectionDashboard dashboardId="high-load" />);
-    /* 2026-10 高负载页改成单行表格：一格放不下整句，面上是短标注「截至 8/10」，
-       整句在 title / aria-label 里（悬浮与读屏拿得到，抽屉里也有整句）。 */
-    await waitFor(() => expect(screen.getByText("截至 8/10")).toBeTruthy());
-    expect(screen.getByText("截至 8/10").getAttribute("title"))
+    /* 2026-11：指标那一格第二行写「8/10 的值」（琥珀色），整句在 title / aria-label 里。
+       改前是「截至 8/10」小标，与「已持续 18 天」并排读起来互相矛盾。 */
+    await waitFor(() => expect(screen.getByText("8/10 的值")).toBeTruthy());
+    expect(screen.getByText("8/10 的值").getAttribute("title"))
       .toMatch(/数据截至 2026-08-10（9 天前）/);
   });
 
@@ -422,7 +422,8 @@ describe("finding cards", () => {
     d.findings[0].da_task_id = "";        // 从没派过
     vi.mocked(api.getInspectionFindings).mockResolvedValue(d);
     render(<InspectionDashboard dashboardId="high-load" />);
-    await waitFor(() => expect(screen.getByText(/判读缺失/)).toBeTruthy());
+    // 2026-11：表格「AI 建议」一列的说法。
+    await waitFor(() => expect(screen.getByText(/没有分析/)).toBeTruthy());
     expect(screen.queryByText(/这次分析没有拿到结果/),
       "「本该判却没派」被说成「回来了是空的」—— 那会让人去重派，而重派"
       + "同样会被额度门拦住",
@@ -468,14 +469,18 @@ describe("finding cards", () => {
      *    如果哪天译名恰好等于机器值（比如新增一档忘了加译名，
      *    `verdictLabel` 会回落成原值）就抓不到。所以两条一起断。
      */
-    vi.mocked(api.getInspectionFindings)
-      .mockResolvedValue(findingsWith("CPUUtilization"));
+    /* 🔴 2026-11：表格写 AI 的**原话**（BFF `adviceOf` 取的建议），不写 verdict 的译名 ——
+       客户原话「你凭什么帮客户定义高位、预期行为，还是劣化？」。机器值同样不许出现。 */
+    const d = findingsWith("CPUUtilization");
+    d.findings[0].ai_action = "先给 3 条慢查询加索引，不需要升配";
+    vi.mocked(api.getInspectionFindings).mockResolvedValue(d);
     render(<InspectionDashboard dashboardId="high-load" />);
-    await waitFor(() => expect(screen.getByText("确有劣化")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("先给 3 条慢查询加索引，不需要升配")).toBeTruthy());
     expect(screen.queryByText("real_degradation"),
       "卡片上打的是机器值 —— 客户看到「判读结论 real_degradation」",
     ).toBeNull();
-    expect(screen.queryByText(/判读缺失/)).toBeNull();
+    expect(screen.queryByText("确有劣化"), "表格又在替客户下定义").toBeNull();
+    expect(screen.queryByText(/没有分析/)).toBeNull();
   });
 });
 

@@ -591,6 +591,19 @@ def create_case(ctx: dict, *, platform: str, severity: str, language: str,
     subject = build_subject(ctx, platform)
     body = build_body(ctx, severity, extra, operator_name, platform)
 
+    # 分类器 / 服务名反查读的 Support 服务目录必须用**目标账号**拉（2026-11-05）：
+    # 计划闸门按调用方账号判，部署账号没有支持计划时用它拉目录必然失败。
+    with case_classifier.catalog_account(account_id):
+        classification = _classify_for_create(ctx, service_text=service_text,
+                                              issue_type=issue_type,
+                                              category_text=category_text)
+    return _execute_create(client, classification, subject=subject, body=body,
+                           severity=severity, language=language)
+
+
+def _classify_for_create(ctx: dict, *, service_text: str, issue_type: str,
+                         category_text: str) -> dict:
+    """`create_case` 的分类那一段（调用方已经套好 `catalog_account(...)`）。"""
     if overrides_cover_classification(service_text, issue_type):
         # 用户把服务和案例类型都填了、且服务在目录里匹配得上 —— 分类器那三个输出
         # 会被 `apply_case_overrides` 全部覆盖掉，跑它等于白烧一次最贵的输入。
@@ -609,11 +622,15 @@ def create_case(ctx: dict, *, platform: str, severity: str, language: str,
             summary_md=ctx.get("summary_md", ""),
         )
         logger.info("Case classification: %s", classification)
-    classification = apply_case_overrides(classification,
-                                          service_text=service_text,
-                                          issue_type=issue_type,
-                                          category_text=category_text)
+    return apply_case_overrides(classification,
+                                service_text=service_text,
+                                issue_type=issue_type,
+                                category_text=category_text)
 
+
+def _execute_create(client, classification: dict, *, subject: str, body: str,
+                    severity: str, language: str) -> CaseResult:
+    """`create_case` 的 CreateCase + 回读 displayId 那一段。"""
     try:
         resp = client.create_case(
             subject=subject,

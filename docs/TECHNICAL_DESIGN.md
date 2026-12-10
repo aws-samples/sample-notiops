@@ -1784,6 +1784,8 @@ notiops/
 ├── lambda_inspection_reconciler/      # 巡检对账(每小时:判读终态 + 采集缺口)
 ├── lambda_inspection_push/            # 巡检结果推送(Rule 每 15 分钟,时段窗口在代码里判)
 ├── inspection/                        # 巡检域逻辑(pipeline / domain / adapters / skills)
+├── security_digest/                   # 安全日报域逻辑(只读采集委派管理员的 GuardDuty / Inspector、日报、IM 命令、忽略清单)
+├── lambda_security_digest/            # 安全日报 Lambda(collect 每小时 / tick 每 15 分钟 / detect / send / preview)
 ├── agent/                             # 手写参考骨架(Strands),**不参与部署**;已与下面那份分叉
 │                                      #   (main.py 438 行 vs 3,318 行,2026-10 实测),读现网行为请读 agent-build/
 ├── agent-build/                       # ★ 现网 Web Chat agent 的源码 + AgentCore CLI 脚手架 ——
@@ -1799,7 +1801,8 @@ notiops/
 │   │   ├── quick_ack.py               # 提问后的 👀 表情(永不抛)
 │   │   ├── live_card.py               # 自刷新进度卡抽象
 │   │   ├── lambda_progress.py         # ★ notiops-im-progress 入口(扫 imtask# 行)
-│   │   └── long_answer.py             # 超长答案落 HTML 报告(不截断)
+│   │   ├── long_answer.py             # 超长答案落 HTML 报告(不截断)
+│   │   └── security_hook.py           # 安全日报 IM 命令 / 卡片按钮的入口(在 NL 路由之前,认不出就放行)
 │   ├── feishu/
 │   │   ├── lambda_ingress.py          # ★ webhook 入口:验签 + 去重 + 异步投递
 │   │   ├── lambda_worker.py           # ★ 真正处理消息 / 卡片回调

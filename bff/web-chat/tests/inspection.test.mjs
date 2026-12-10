@@ -1798,11 +1798,14 @@ t("★★★ deleteExclusion 漏门是越权**读**（响应带被删行的属�
 });
 
 t("★★★ 三个写入端点的路由都把 visible 传下去了", async () => {
+  // `visibleWithDeploy()` = visibleAccountSet ∪ 部署账号（2026-11-05 审查 A-4），两种都算传了。
   const src = readFileSync(join(HERE, "..", "index.mjs"), "utf8");
+  assert.ok(/const visibleWithDeploy = async \(\) =>\s*withDeploymentAccount\(await visibleAccountSet\(/.test(src),
+    "visibleWithDeploy 必须基于 visibleAccountSet");
   for (const [label, re] of [
-    ["scope", /putInspectionExclusion\([\s\S]{0,220}?visibleAccountSet\(/],
-    ["renew", /renewInspectionExclusion\([\s\S]{0,220}?visibleAccountSet\(/],
-    ["delete", /deleteInspectionExclusion\([\s\S]{0,220}?visibleAccountSet\(/],
+    ["scope", /putInspectionExclusion\([\s\S]{0,220}?(?:visibleAccountSet|visibleWithDeploy)\(/],
+    ["renew", /renewInspectionExclusion\([\s\S]{0,220}?(?:visibleAccountSet|visibleWithDeploy)\(/],
+    ["delete", /deleteInspectionExclusion\([\s\S]{0,220}?(?:visibleAccountSet|visibleWithDeploy)\(/],
   ]) {
     assert.ok(re.test(src),
       `/${label} 路由没有把 visibleAccountSet 传给数据层 —— `

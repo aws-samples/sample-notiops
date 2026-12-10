@@ -18,7 +18,11 @@ export interface ProposedAction {
   done?: boolean;
   /** `duplicate:true` = BFF 回放的**同一操作既有结果**（没有重复执行；见 support.mjs 幂等段）。
    *  卡上必须明说，否则用户以为自己刚刚又开了一个案例。 */
-  result?: { ok: boolean; verified?: boolean; status?: string; message?: string; caseId?: string; displayId?: string; duplicate?: boolean };
+  /** 失败时 BFF 可能只回 `{error, required|account}`（403 门禁，没有 `message`）——
+   *  这两个字段让卡片能说清是哪道门拦的，见 Message.tsx 的 `failureText`。 */
+  result?: { ok: boolean; verified?: boolean; status?: string; message?: string; code?: string;
+             error?: string; required?: string; account?: string;
+             caseId?: string; displayId?: string; duplicate?: boolean };
 }
 
 export interface Followup { label: string; prompt?: string; url?: string }

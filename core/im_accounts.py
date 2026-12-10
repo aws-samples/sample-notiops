@@ -26,8 +26,9 @@ Agent Space 时走 `_not_onboarded`。多写一份只会让两处判据漂移。
 from __future__ import annotations
 
 import logging
+import re
 
-from core import im_prefs
+from core import im_prefs, nl_router
 from shared import account_scope
 
 logger = logging.getLogger(__name__)
@@ -209,5 +210,149 @@ def allowed_accounts() -> str:
     return ",".join(ids)
 
 
+# ---------------------------------------------------------------------------
+# 按 id / id 前缀 / 账号名找账号（2026-11-05）
+# ---------------------------------------------------------------------------
+# 客户反馈：七八个账号的部署里，IM 只认 `/account <12 位数字>`，而客户记得的是账号名
+# （Web 上登记的 `account_name`）或号码前几位（「677 那个账号」）。这里是两个入口共用的
+# 那一份匹配：`/account <参数>`（`pref_commands.account_reply`）与「这句话里点名了哪个
+# 账号」（`mentioned_account`，`platforms/common/router.dispatch` 每轮调一次）。
+#
+# 候选集**只有**部署账号 + Web 上启用的账号 —— 与 `allowed_accounts()` 同一个集合。
+# 匹配不上 / 匹配到不止一个都返回空，**绝不猜**：猜错的代价是答案或工单落在另一个账号。
+
+#: 账号名太泛时不参与「点名」匹配 —— 词表在 `core.nl_router`（CJK 输入词表的归属地）。
+_NAME_STOPWORDS = nl_router.ACCOUNT_NAME_STOPWORDS
+#: 「点名」匹配用的注册表短缓存（秒）。命中之后**一定**再用不带缓存的
+#: `selectable_ids()` 复核一次（不变量 #2：Web 上停用必须立刻生效），所以缓存只决定
+#: "要不要多查一次"，不决定"能不能用"。
+_MENTION_TTL_SEC = 30
+_mention_cache: tuple[float, list[dict]] | None = None
+
+
+def _reset_mention_cache() -> None:
+    """只给测试用。"""
+    global _mention_cache
+    _mention_cache = None
+
+
+def _candidates(*, cached: bool = False) -> list[tuple[str, str]]:
+    """`[(账号号, 账号名), …]`，部署账号第一（名字为空）。单账号部署只有部署账号。"""
+    deploy = deploy_account_id()
+    out: list[tuple[str, str]] = [(deploy, "")] if deploy else []
+    if locked_account_id() is not None:
+        return out
+    if cached:
+        import time
+        global _mention_cache
+        now = time.monotonic()
+        if _mention_cache is None or now - _mention_cache[0] > _MENTION_TTL_SEC:
+            _mention_cache = (now, list_selectable())
+        rows = _mention_cache[1]
+    else:
+        rows = list_selectable()
+    for it in rows:
+        acct = str(it.get("account_id") or "").strip()
+        if acct and acct != deploy:
+            out.append((acct, str(it.get("account_name") or "").strip()))
+    return out
+
+
+def _usable_name(name: str, acct: str) -> bool:
+    n = (name or "").strip().lower()
+    return len(n) >= 2 and n != acct and n not in _NAME_STOPWORDS
+
+
+def lookup(arg: str) -> tuple[str, list[str]]:
+    """`/account` 的参数 → `(账号号, 所有命中的账号号)`。没有唯一命中时第一项为空串。
+
+    依次试：12 位精确 → 3~11 位数字当 id 前缀 → 账号名（不分大小写，先精确、再前缀）。
+    """
+    a = (arg or "").strip().lower()
+    if not a:
+        return "", []
+    cands = _candidates()
+    if a.isdigit():
+        if len(a) == 12:
+            hit = [c for c, _ in cands if c == a]
+        elif len(a) >= 3:
+            hit = [c for c, _ in cands if c.startswith(a)]
+        else:
+            hit = []
+        return (hit[0] if len(hit) == 1 else ""), hit
+    exact = [c for c, n in cands if n and n.lower() == a]
+    if exact:
+        return (exact[0] if len(exact) == 1 else ""), exact
+    pre = [c for c, n in cands if _usable_name(n, c) and n.lower().startswith(a)]
+    return (pre[0] if len(pre) == 1 else ""), pre
+
+
+_FULL_ID_RE = re.compile(r"(?<!\d)(\d{12})(?!\d)")
+_PREFIX_RES = nl_router.ACCOUNT_MENTION_PREFIX_RES
+
+
+def mentioned_account(text: str) -> str:
+    """这句话里**点名**了哪个可用账号。返回账号号（可能就是部署账号）；没有 / 不唯一 → `""`。
+
+    三档，高的一档命中就不看低的：
+      1. 完整 12 位号码；
+      2. 紧挨着「账号 / account」的 3~11 位数字（「677 账号」「account 677」）当 id 前缀 ——
+         光秃秃的「677」不算，「过去 677 秒」这种数字太常见；
+      3. 账号名，整词匹配（ASCII 名字前后不能是字母数字，中文名直接子串），太泛的名字
+         （`_NAME_STOPWORDS`）不参与。
+
+    另外「部署账号 / deployment account」这个角色词点的是部署账号，与上面命中的账号一起算
+    （词表 `nl_router.DEPLOY_ACCOUNT_MENTION_RE`）。
+
+    单账号部署永远返回 `""`（只有一个账号，点不点名都一样）。
+    """
+    s = (text or "").strip()
+    if not s or locked_account_id() is not None:
+        return ""
+    cands = _candidates(cached=True)
+    if len(cands) < 2:
+        return ""
+    ids = [c for c, _ in cands]
+
+    found = {m for m in _FULL_ID_RE.findall(s) if m in ids}
+    if not found:
+        for rx in _PREFIX_RES:
+            for p in rx.findall(s):
+                hit = [c for c in ids if c.startswith(p)]
+                if len(hit) == 1:
+                    found.add(hit[0])
+    if not found:
+        low = s.lower()
+        for c, n in cands:
+            if not _usable_name(n, c):
+                continue
+            nl = n.lower()
+            if nl.isascii():
+                if re.search(rf"(?<![a-z0-9_\-]){re.escape(nl)}(?![a-z0-9_\-])", low):
+                    found.add(c)
+            elif nl in low:
+                found.add(c)
+    # 「部署账号 / deployment account」这个角色词（审查 B-12）。**并进**候选集而不是单开一档：
+    # 「对比部署账号和 677 账号的 EC2」点名了两个账号，照样不猜。
+    if ids[0] == deploy_account_id() and nl_router.DEPLOY_ACCOUNT_MENTION_RE.search(s):
+        found.add(ids[0])
+    if len(found) != 1:
+        if len(found) > 1:
+            logger.info("im_accounts.mentioned_account: %d accounts named — not guessing",
+                        len(found))
+        return ""
+    acct = found.pop()
+    # 复核（不带缓存）：Web 上刚停用的账号不许再被点名用上。部署账号不在注册表里，免检。
+    if acct != deploy_account_id() and acct not in selectable_ids():
+        return ""
+    return acct
+
+
+def resolve_mention(text: str) -> tuple[str, str]:
+    """`router.dispatch(mention_resolver=…)` 用的那个形状：`(点名的账号号, 部署账号号)`。"""
+    return mentioned_account(text), deploy_account_id()
+
+
 __all__ = ["allowed_accounts", "deploy_account_id", "is_locked", "is_stale",
-           "list_selectable", "locked_account_id", "resolve", "selectable_ids"]
+           "list_selectable", "locked_account_id", "lookup", "mentioned_account",
+           "resolve", "resolve_mention", "selectable_ids"]

@@ -81,7 +81,7 @@ NotiOps 以 **只读 Web Chat 控制台** 为主入口:浏览器里直接和 AWS
 │                                                                                              │
 │  ── 共享基础设施 ──                                                                          │
 │                                                                                              │
-│  DynamoDB × 5 │ S3（报告 + 前端 + Onboarding 模板）│ Secrets Manager │ SSM Parameter Store   │
+│  DynamoDB × 6 │ S3（报告 + 前端 + Onboarding 模板）│ Secrets Manager │ SSM Parameter Store   │
 │  SNS │ SQS DLQ │ Cognito User Pool │ Custom Event Bus                                       │
 └──────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -91,7 +91,7 @@ NotiOps 以 **只读 Web Chat 控制台** 为主入口:浏览器里直接和 AWS
 | Stack | 内容 |
 |-------|------|
 | `WebChatStack`(主入口) | Web Chat:Strands / Bedrock **AgentCore Runtime** agent + BFF Lambda(`notiops-web-chat-bff`)+ Function URL(`AWS_IAM`,SSE 流式)+ DynamoDB 单表 `notiops-web-chat`(会话 / 消息 + notif 收件箱段)+ Cognito Identity Pool。收件箱的**写侧** `notiops-web-notif-handler` 不在本栈,在 `NotiOpsBackendStack` |
-| `NotiOpsBackendStack` | 后台 Lambda(10~11 个业务 Lambda:Notifier / CostAnalyzer / CurFinalizer / 巡检 4 个 / DevOpsCallback / PushHandler / WebNotifHandler / PHDForwarder(可选))+ DynamoDB × 4(`notiops-conversations` / `notiops-config` / `notiops-inspection` / `notiops-metrics`)+ S3 共用数据桶 + Reports CloudFront(在线报告)+ EventBridge + SNS/SQS + Cognito User Pool + Custom Event Bus + Onboarding 资源。**不再有 API Gateway REST API** —— 随老控制台一起退役(2026-09-04) |
+| `NotiOpsBackendStack` | 后台 Lambda(11~12 个业务 Lambda:Notifier / CostAnalyzer / CurFinalizer / 巡检 4 个 / DevOpsCallback / PushHandler / WebNotifHandler / SecurityDigest / PHDForwarder(可选))+ DynamoDB × 5(`notiops-conversations` / `notiops-config` / `notiops-inspection` / `notiops-metrics` / `notiops-security`)+ S3 共用数据桶 + Reports CloudFront(在线报告)+ EventBridge + SNS/SQS + Cognito User Pool + Custom Event Bus + Onboarding 资源。**不再有 API Gateway REST API** —— 随老控制台一起退役(2026-09-04) |
 | `ImStack`(选了 IM 才建) | **IM 的正式运行路径**:每平台一个 **API Gateway HTTP API**(公网入口,`$default` catch-all,阶段级限流 50 rps)+ 一对 Lambda —— ingress(平台签名校验 + `reservedConcurrentExecutions=10`)+ worker(900s)、共用依赖 Layer、事件去重表、进度轮询 Lambda。Outputs 里的 `FeishuWebhookUrl` / `SlackWebhookUrl` / `DingtalkWebhookUrl` 就是要填进 IM 平台控制台的请求地址 |
 | ~~`BotStack`~~ | ❌ **2026-09-03(M2)已退役,不再部署**。原来是 IM 的长连接实现:VPC + ECS Fargate Cluster + ECR(bot 镜像)+ 每平台一个 Fargate Service + MCP sidecar。`infra/bin/app.ts` 不再实例化它;`infra/lib/bot-stack.ts` 与三个 Dockerfile **故意留在仓库里**当源码级回滚路径(回滚要重建 VPC/ECS + 重新构建镜像,~20 分钟,见 [IM_WEBHOOK_SETUP.md](IM_WEBHOOK_SETUP.md) §1.6)。它**没有任何 CFN Export**,所以删掉不会影响别的栈 |
 
@@ -119,6 +119,7 @@ NotiOps 以 **只读 Web Chat 控制台** 为主入口:浏览器里直接和 AWS
 |------|------|------|
 | `notiops-conversations` | PK = `lookup_key` | IM ↔ DevOps Agent ↔ Lambda 的跨链路状态(event# / incident# / task# / progress# / push_dedup# / locale#…),TTL 自动清理,DeletionPolicy: Retain |
 | `notiops-inspection` | PK / SK + GSI1 | 资源巡检:指标序列 / 轮次 / finding / 排除范围 / 投递目标 / 配置版本等(PK 前缀的唯一来源是 `inspection/adapters/keys.py` 的 `Prefix` 枚举);GSI1 是 finding 的跨账号统一视图(稀疏索引);TTL 自动清理,DeletionPolicy: Retain + PITR |
+| `notiops-security` | PK / SK | 安全日报(GuardDuty + Inspector 高危 findings):设置 / 委派管理员识别结果 / 每次采集的摘要与快照 / 日报水位 / 编号映射与指针(`secnum#…`,`latest` / `msg#<id>` / `msg#<id>#<MMDD>-<n>`)/ 忽略规则与待确认(`secign#rules`、`secign#pending`)/ 审计(`secaudit#log`,不过期)(PK 前缀的唯一来源是 `security_digest/adapters/keys.py`);IM worker 只经 `SecurityDigestImCommands` 做 item 级读写;BFF 经 `SecurityDigestTableReadWrite` 读写设置、忽略规则(Web 新建 / 撤销)和审计;TTL 自动清理,DeletionPolicy: Retain + PITR。方式 A 不建 |
 | `notiops-metrics` | PK / SK + GSI1 | 老 idle 巡检遗留。仍由 CDK 无条件创建、`METRICS_TABLE` 仍注入各 Lambda,但 `shared/queries` 下已**没有**业务模块读写它(只剩 `_client.metrics_table()` 这个表句柄,现在只有 `tests/queries/` 引用) |
 | `notiops-config` | PK / SK + GSI1 + GSI2 | 单表多业务配置与结果,DeletionPolicy: Retain。**方式 A 也建这张表**(同名同键同 GSI,见 `infra/lib/constructs/minimal-base-core.ts`) |
 
@@ -161,6 +162,7 @@ NotiOps 以 **只读 Web Chat 控制台** 为主入口:浏览器里直接和 AWS
 | Lambda — Inspection Executor (`lambda_inspection_executor`) | 1024MB / 15min(`notiops-inspection-executor`),SQS 消费(`batchSize=1`、`maxConcurrency=3`),一条消息 = 一个账号一整轮巡检:采集 → 判定 → finding 落 `notiops-inspection` |
 | Lambda — Inspection Reconciler (`lambda_inspection_reconciler`) | 256MB / 5min(`notiops-inspection-reconciler`),每 1 小时对账已派发判读任务的终态(补 EventBridge 事件丢失)并检查采集覆盖缺口 |
 | Lambda — Inspection Push (`lambda_inspection_push`) | 512MB / 5min(`notiops-inspection-push`),每 15 分钟醒一次,只在推送时段窗口内把当日巡检结论按投递目标投给各 IM 群(投递目标是 `notiops-inspection` 表里的登记行,本版本还没有面向客户的登记途径:没有网页入口、`setup.sh` 不问) |
+| Lambda — Security Digest (`lambda_security_digest`) | 1024MB / 10min(`notiops-security-digest`),单独的执行角色 `notiops-security-digest-role`。每 1 小时(或 Web 上「立即刷新」异步触发)进 GuardDuty / Inspector 的委派管理员账号,逐区域只读拉取全组织达到门槛的活跃 findings → 合并 / 分类 → 快照落 `notiops-security`;「自动识别」也走它。运行时对安全服务只读 |
 | Lambda — Notifier (`lambda4_notifier`) | 256MB / 10min(`notiops-notifier`),定时推送每日汇总(资源巡检段 + 成本异常段 + 过去 24h 调查汇总);PHD 事件由独立的 PHD Forwarder 处理,不在此 |
 | Lambda — CostAnalyzer (`lambda5_cost_analyzer`) | 512MB / 15min,每日 Cost Explorer 异常分析 |
 | Lambda — CUR Finalizer (`lambda6_cur_finalizer`) | 256MB / 10min,CUR 首次交付后自动部署 Athena 集成。两个触发:`setup.sh` 建的 T+25h 一次性 EventBridge Scheduler(快速路)+ 常驻的 `notiops-cur-finalizer-selfheal` 每 4 小时一次(自愈:交付晚了、crawler 没爬完也能补上;已 `READY` 或根本没建 CUR 时一次 GetItem 就返回) |
@@ -169,7 +171,7 @@ NotiOps 以 **只读 Web Chat 控制台** 为主入口:浏览器里直接和 AWS
 | Lambda — DevOps Callback (`devops_agent_callback`) | 256MB / 120s,跨账户拉一次长报告 → S3 + summary_card(DA 报告按上限确定性切一段,0 token,2026-09-05 起不调 Bedrock;`CardMode` 那一档的值仍叫 `BEDROCK`,只为兼容已落库的配置)→ 入 `invst#` 行 |
 | Lambda — PHD Forwarder (`phd_event_forwarder`) | 128MB / 90s,AWS Health 事件 LLM 翻译,SNS 触发 |
 | Lambda — IM ingress (`platforms/{feishu,slack,dingtalk}/lambda_ingress.py`) | 2048MB / 20s,只验签 + 幂等去重 + 异步 invoke worker;由 HTTP API 触发,`reservedConcurrentExecutions=10`。内存给到 2048MB 是为了压住冷启动 —— Lambda 的 INIT 阶段有 10s 硬上限(不受函数 timeout 约束),内存给小了 init 就会超时并挪到首次 invoke 里重跑,见 `infra/lib/constructs/im-core.ts` 里那段实测记录 |
-| Lambda — IM worker (`platforms/{feishu,slack,dingtalk}/lambda_worker.py`) | 900s,真正处理消息 / 卡片回调,import `core/` |
+| Lambda — IM worker (`platforms/{feishu,slack,dingtalk}/lambda_worker.py`) | 900s,真正处理消息 / 卡片回调,import `core/`。安全日报群里的 `#1201-3 是什么` / `忽略 …` / `确认` 在路由之前由 `platforms/common/security_hook.py` 截下(只认固定写法,认不出原样往下走;方式 B 才有 `SECURITY_TABLE`) |
 | Lambda — IM progress (`notiops-im-progress`) | 512MB / 5min(`platforms.common.lambda_progress.handler`),每 1 分钟被 EventBridge 唤醒刷新调查进度卡 |
 | ~~ECS Fargate — IM bots (`platforms/{feishu,slack,dingtalk}/app/`)~~ | ❌ 2026-09-03(M2)退役,不再创建。应用代码(`app/main.py`)与 Dockerfile 保留在仓库里作回滚路径,不被任何 app 引用;三家(含钉钉)现在都走上面那对 webhook Lambda |
 
@@ -191,7 +193,7 @@ NotiOps 以 **只读 Web Chat 控制台** 为主入口:浏览器里直接和 AWS
 | 资源 | 说明 |
 |------|------|
 | Lambda Function URL(`notiops-web-chat-bff`) | Web Chat 的对外入口,`AWS_IAM` + SigV4(浏览器经 Cognito Identity Pool 拿临时凭证签名),SSE 流式。**整套系统已经没有 API Gateway REST API** —— 老的 Dashboard / MCP 后端 REST API 已于 2026-09-04 随老控制台一起退役 |
-| EventBridge 定时规则 × 6(`NotiOpsBackendStack`) | cron 两条:`notiops-daily-cost-analysis` 01:15 UTC 成本异常分析、`notiops-daily-notification` 02:00 UTC 通知;rate 四条:`notiops-inspection-scheduler` 每 15 分钟、`notiops-inspection-push` 每 15 分钟、`notiops-inspection-reconciler` 每 1 小时、`notiops-cur-finalizer-selfheal` 每 4 小时(CUR 阶段二自愈)—— 具体巡检时刻与推送窗口存 DynamoDB,改时间不用重新部署。`ImStack` 的 ingress 保活(每平台一条,每 4 分钟)、进度轮询(每 1 分钟)与 `WebChatStack` 的 CUR 仪表盘预热(22:00 UTC,配了 CUR 数据源才建)不计在这 6 条里 |
+| EventBridge 定时规则 × 8(`NotiOpsBackendStack`) | cron 三条:`notiops-daily-cost-analysis` 01:15 UTC 成本异常分析、`notiops-daily-notification` 02:00 UTC 通知、`notiops-security-digest-tick` 每小时 0/15/30/45 分(安全日报定时发送:到设置页配的时间才发,每个投递目标每天一次;顺带把过期没人处理的飞书汇总卡改成「已过期」。用 cron 不用 rate:rate 的相位随规则创建时刻漂,08:30 会拖到 08:39);rate 五条:`notiops-inspection-scheduler` 每 15 分钟、`notiops-inspection-push` 每 15 分钟、`notiops-inspection-reconciler` 每 1 小时、`notiops-cur-finalizer-selfheal` 每 4 小时(CUR 阶段二自愈)、`notiops-security-digest-collect` 每 1 小时(安全日报快照)—— 具体巡检时刻与推送窗口存 DynamoDB,改时间不用重新部署。`ImStack` 的 ingress 保活(每平台一条,每 4 分钟)、进度轮询(每 1 分钟)与 `WebChatStack` 的 CUR 仪表盘预热(22:00 UTC,配了 CUR 数据源才建)不计在这 8 条里 |
 | EventBridge (Health) | `aws.health` 事件规则 → PHD SNS Topic |
 | SNS Topic | 闲置告警 / PHD 事件聚合(支持跨账号 Publish) |
 
@@ -206,7 +208,7 @@ NotiOps 以 **只读 Web Chat 控制台** 为主入口:浏览器里直接和 AWS
 
 | AWS 服务 | 用途 |
 |----------|------|
-| DynamoDB × 5 | 后台 4 张(`NotiOpsBackendStack`):`notiops-conversations`(IM / 跨链路状态)+ `notiops-inspection`(资源巡检)+ `notiops-config`(配置 / 调查 / 成本单表)+ `notiops-metrics`(老 idle 巡检遗留);再加 Web Chat 的 `notiops-web-chat` 单表(`WebChatStack`) |
+| DynamoDB × 6 | 后台 5 张(`NotiOpsBackendStack`):`notiops-conversations`(IM / 跨链路状态)+ `notiops-inspection`(资源巡检)+ `notiops-config`(配置 / 调查 / 成本单表)+ `notiops-metrics`(老 idle 巡检遗留)+ `notiops-security`(安全日报,方式 A 不建);再加 Web Chat 的 `notiops-web-chat` 单表(`WebChatStack`) |
 | Lambda × 10~11 | 业务计算:Notifier / CostAnalyzer / CurFinalizer / 巡检四个(scheduler + executor + reconciler + push)/ DevOpsCallback / PushHandler / WebNotifHandler / PHDForwarder(**默认建**,`-c skipPhd=true` / `ENABLE_PHD=false ./setup.sh` 时不建;没配飞书时它在调 Bedrock 之前就早退),另有 CDK 自管的 Custom Resource Lambda(seed-data / auto-onboard) |
 | Lambda — IM (ImStack) | 每平台 ingress + worker 一对 + 进度轮询;ingress 由 HTTP API 触发收 webhook |
 | ~~ECS Fargate + ECR~~ | ❌ 2026-09-03(M2)退役 —— IM 已全量走 Lambda,pricing/cost MCP sidecar 也随之下线(IM Lambda 侧显式 `AWS_MCP_PRICING_ENABLED=false` / `AWS_MCP_COST_ENABLED=false`) |

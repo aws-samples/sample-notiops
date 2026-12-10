@@ -290,7 +290,8 @@ describe("闲置轮的卡片不显示「判读缺失」", () => {
     await waitFor(() => {
       expect(screen.queryByText(/notiops-tb-rds-prod/)).not.toBeNull();
     });
-    expect(screen.queryByText(/判读缺失/) || screen.queryByText(/Analysis missing/),
+    // 2026-11：高负载表格「AI 建议」一列写「没有分析 · 可在详情里发起」。
+    expect(screen.queryByText(/没有分析/) || screen.queryByText(/No analysis/),
       "高负载 finding 因额度没判读，却不标出来 —— 「没判」与「判了说没问题」"
       + "长得一样（R12.4）",
     ).not.toBeNull();
@@ -1382,7 +1383,9 @@ describe("卡片与页头的交互", () => {
     await waitFor(() => {
       expect(screen.queryByText(/notiops-tb-rds-prod/)).not.toBeNull();
     });
-    expect(screen.queryByText(/未做根因分析/),
+    // 🔴 2026-11：高负载页不再按条数另挂「另有 N 项未做根因分析」（同屏两套口径），
+    //    改成逐行标出 —— 那一行的「AI 建议」写「没有分析」。
+    expect(screen.queryByText(/没有分析/),
       "后端说有 1 项未做根因分析却不显示 —— 客户会以为看板就是全部（R10.6）",
     ).not.toBeNull();
   });

@@ -142,7 +142,11 @@ def from_aws_health(event: dict) -> PushEvent | None:
         if isinstance(e, dict)
     )
     region = event.get("region", "")
-    account = event.get("account", "")
+    # 受影响账号优先取 `detail.affectedAccount`（2026-11-05 审查 N-2）。开了 Health organizational
+    # view 后，管理账号 / 委派管理员的 default bus 会收到**全组织**的 Health 事件，信封 `account`
+    # 是接收方（= 部署账号）—— 只读信封会把成员的事件标成部署账号，收件箱卡片与「深入调查」都派错
+    # 账号。成员账号自己转发来的事件两者相同，不受影响。
+    account = str(detail.get("affectedAccount") or event.get("account", "") or "")
 
     severity = {
         "issue": "critical",

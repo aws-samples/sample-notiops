@@ -1162,15 +1162,28 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
               "previous account.",
     },
     "account.unknown": {
-        "zh": "🤔 没看懂 `{arg}` —— AWS 账号 id 是 12 位数字。",
-        "en": "🤔 Didn't understand `{arg}` — an AWS account id is 12 digits.",
+        "zh": "🤔 没找到 `{arg}` 对应的账号 —— 可以用 12 位账号 id、id 的前几位,"
+              "或 Web 上登记的账号名。",
+        "en": "🤔 No account matches `{arg}` — use the 12-digit id, its first few digits, "
+              "or the account name registered in the web app.",
+    },
+    # 2026-11-05:`/account 6` 这类前缀 / 名字同时命中好几个。**不猜** —— 猜错 = 整个群
+    # 下一轮开始问的是另一个账号。
+    "account.ambiguous": {
+        "zh": "🤔 `{arg}` 同时对得上好几个账号:{accounts}。请多给几位数字,或用完整账号 id。",
+        "en": "🤔 `{arg}` matches more than one account: {accounts}. Give a few more "
+              "digits or the full account id.",
     },
     "account.usage": {
-        "zh": "用法:`account` 看当前 + 列出可选 · `account <12 位账号 id>` 切换 · "
-              "`account default` 回到部署账号。上车 / 启用只在 Web 端做。",
+        "zh": "用法:`account` 看当前 + 列出可选 · `account <账号 id / id 前几位 / 账号名>` 切换 · "
+              "`account default` 回到部署账号;也可以直接说「切到 xxx 账号」。"
+              "只想问一句别的账号,在问题里写上它的号码或名字即可(只这一轮生效)。"
+              "上车 / 启用只在 Web 端做。",
         "en": "Usage: `account` to see the current one and list the options · "
-              "`account <12-digit id>` to switch · `account default` back to the deployment "
-              "account. Onboarding and enabling happen in the web app.",
+              "`account <id / first digits / name>` to switch · `account default` back to "
+              "the deployment account; you can also say \"switch to account xxx\". To ask "
+              "one question about another account, just name its id or name in the "
+              "question (that turn only). Onboarding and enabling happen in the web app.",
     },
     "account.case_notice": {
         # 2026-09-07 起 `case` 也跟着切了（跨账号建案）。这句话**留着**而不是删掉：
@@ -1355,6 +1368,12 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
         # 一行字,带上"(默认)"就太长了。
         "zh": "账号: {account}(部署账号)",
         "en": "Account: {account} (deployment account)",
+    },
+    # 2026-11-05:这一轮的账号是用户**在这句话里点名**的(不是会话的 `/account` 设置)。
+    # 必须说出来:下一句不点名就回到会话账号,不说的话客户会以为整个群已经切过去了。
+    "router.account_mentioned_suffix": {
+        "zh": "(按这句话里点名的账号,只这一轮)",
+        "en": " (named in this message, this turn only)",
     },
     # ── 第三条路(阿里云 STAROps,2026-09-14)的落款两段 ────────────────────────
     # 为什么不复用 `router.direct_no_token`:那句的**字面**是「直连 DevOps Agent」。
@@ -1776,6 +1795,51 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "case.create.fail_subscription": {
         "zh": "当前账号的 Support 计划不支持开 case。需要升级到 Business 或 Enterprise 计划。",
         "en": "The current account's Support plan does not allow creating cases. Please upgrade to Business or Enterprise.",
+    },
+    # ── 开案例的目标账号回落（2026-11-05，698 现网 + 客户报）────────────────────
+    # 会话账号（默认 = 部署账号）开不了案例时，多账号部署里**不再**直接回一张红卡结束 ——
+    # 那张红卡把带账号下拉的表单整个挡掉了，而别的已启用账号多半开得了。
+    # 选择逻辑在 `platforms/common/account_picker.choose_case_target`。
+    "case.target.switched": {
+        "zh": "ℹ️ 会话账号 `{from_account}` 开不了案例({reason}),已默认选中 `{to_account}`。"
+              "要开到别的账号,请在下面的账号里改。",
+        "en": "ℹ️ The conversation's account `{from_account}` can't open cases ({reason}), so "
+              "`{to_account}` is selected instead. Pick another account below if needed.",
+    },
+    "case.target.tag_unavailable": {
+        "zh": "⚠ 开不了:{reason}",
+        "en": "⚠ unavailable: {reason}",
+    },
+    "case.target.none_title": {
+        "zh": "❌ 没有能开案例的账号",
+        "en": "❌ No account can open a case",
+    },
+    "case.target.none_body": {
+        "zh": "检查了下面这些账号,都开不了案例:\n{rows}\n\n可以在 AWS 控制台的 Support Center "
+              "手工提交,或在 Web 端「更多 → 管理 → 账户」确认成员账号的接入状态。",
+        "en": "None of these accounts can open a case:\n{rows}\n\nYou can file it by hand in "
+              "Support Center in the AWS console, or check the member accounts under More → "
+              "Admin → Accounts in the web app.",
+    },
+    "case.target.none_row": {
+        "zh": "· `{account}`:{reason}",
+        "en": "· `{account}`: {reason}",
+    },
+    "case.target.reason.support_plan_required": {
+        "zh": "没有 Business / Enterprise 支持计划",
+        "en": "no Business or Enterprise support plan",
+    },
+    "case.target.reason.access_denied": {
+        "zh": "角色缺少 Support API 权限",
+        "en": "the role lacks Support API permissions",
+    },
+    "case.target.reason.cross_account_unavailable": {
+        "zh": "拿不到跨账号凭证",
+        "en": "cross-account credentials unavailable",
+    },
+    "case.target.reason.other": {
+        "zh": "暂时不可用",
+        "en": "unavailable right now",
     },
     # 跨账号建案的两种失败（2026-09-07）。都必须给出**出路**：只说"失败了"等于让
     # 客户去猜是自己没上车、还是没给权限、还是我们坏了。

@@ -15,7 +15,7 @@
  * 显式信任本 BFF Role，见 infra/lib/web-chat-stack.ts §1c 注释）。
  */
 import { DevOpsAgentClient, ListAssociationsCommand } from "@aws-sdk/client-devops-agent";
-import { OrganizationsClient, DescribeOrganizationCommand } from "@aws-sdk/client-organizations";
+import { OrganizationsClient, DescribeOrganizationCommand, ListAccountsCommand } from "@aws-sdk/client-organizations";
 import { STSClient, AssumeRoleCommand } from "@aws-sdk/client-sts";
 // safeErr：异常一律压成"类型名/错误码"再进响应体（见 safe_err.mjs）。
 import { safeErr } from "./safe_err.mjs";
@@ -157,8 +157,14 @@ export async function findPayerAccount() {
     // （findPayerAccount 抛出 → _getCeClient/_getBudgetsClient 抛出 → 仪表盘卡片全空）。
     if (payerId && SELF_ACCOUNT_ID && payerId === SELF_ACCOUNT_ID) return null;
     if (payerId && SELF_ACCOUNT_ID) {
-      const roleArn = `arn:aws:iam::${payerId}:role/${PAYER_COST_ROLE_PREFIX}${SELF_ACCOUNT_ID}`;
-      return { accountId: payerId, roleArn, isPayer: true, assumable: true, source: "organizations" };
+      // 先用注册表里 payer 自己那一行的 `role_arn`（2026-11-05 审查 C-1）：StackSets 委派管理员
+      // 部署（工具账号 ≠ 管理账号）时，管理账号作为成员接入后有一个**模板真建了**的
+      // `notiops-cross-account-role-*`（带 ce:Get* / budgets:ViewBudget）。下面那个约定名
+      // 仓库里没有任何模板建它，assume 失败被吞掉 → 静默退回工具账号自己的 CE，每个成员都是 0。
+      const registered = await _registryRoleArn(payerId);
+      const roleArn = registered || `arn:aws:iam::${payerId}:role/${PAYER_COST_ROLE_PREFIX}${SELF_ACCOUNT_ID}`;
+      return { accountId: payerId, roleArn, isPayer: true, assumable: true,
+               source: registered ? "registry" : "organizations" };
     }
   } catch {
     // 无 organizations:DescribeOrganization 权限或非 org 成员 → 走下面兜底
@@ -170,6 +176,67 @@ export async function findPayerAccount() {
   } catch {
     return null;
   }
+}
+
+/** 注册表 `account#<id>` 里**已启用**账号的 `role_arn`；没有 / 停用 / 读不到 → `""`（不抛）。 */
+async function _registryRoleArn(accountId) {
+  try {
+    const { DynamoDBClient } = await import("@aws-sdk/client-dynamodb");
+    const { DynamoDBDocumentClient, GetCommand } = await import("@aws-sdk/lib-dynamodb");
+    const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+    const r = await ddb.send(new GetCommand({
+      TableName: process.env.CONFIG_TABLE || "notiops-config",
+      Key: { PK: `account#${accountId}`, SK: "meta" },
+    }));
+    const it = r.Item;
+    return it && it.enabled === true ? String(it.role_arn || "") : "";
+  } catch {
+    return "";
+  }
+}
+
+// ── 这个成员账号在不在部署账号所在的组织里（2026-11-05 多账号审查 C-1）──────────────
+// 成本看板选中成员账号时，原来一律用 payer（或部署账号自己）的 CE + `LINKED_ACCOUNT=<成员>` 过滤。
+// 跨 Payer 手动接入的成员（现网 677，在另一个组织里）根本不在这个 payer 的账单里，过滤出来
+// 就是 0 —— 看板说「这个账号本月 $0」，一个错误都不报。调用方据这里的结论改用成员自己的凭证。
+// 用 `ListAccounts`（BFF 在 org 模式下有这条权限；`DescribeAccount` 没授）。10 分钟缓存。
+let _orgIds = null;
+let _orgIdsAt = 0;
+let _orgIdsFailAt = 0;
+const ORG_IDS_TTL_MS = 10 * 60 * 1000;
+const ORG_IDS_FAIL_TTL_MS = 60 * 1000;
+
+/** 只给测试用。 */
+export function _resetOrgIdsCache() { _orgIds = null; _orgIdsAt = 0; _orgIdsFailAt = 0; }
+
+/** `true` 在组织里 / `false` 不在（或部署账号根本不在任何组织里）/ `null` 不知道
+ *  （部署账号不是管理账号、没有 `ListAccounts` 权限 —— 调用方保持原来的行为）。 */
+export async function accountInDeploymentOrg(accountId, { client } = {}) {
+  const id = String(accountId || "").trim();
+  if (!id) return true;
+  const now = Date.now();
+  if (!_orgIds || now - _orgIdsAt > ORG_IDS_TTL_MS) {
+    if (_orgIdsFailAt && now - _orgIdsFailAt < ORG_IDS_FAIL_TTL_MS) return null;
+    try {
+      const org = client || new OrganizationsClient({ region: "us-east-1" });
+      const ids = new Set();
+      let token;
+      do {
+        const r = await org.send(new ListAccountsCommand(token ? { NextToken: token } : {}));
+        for (const a of r.Accounts || []) if (a.Id) ids.add(String(a.Id));
+        token = r.NextToken;
+      } while (token);
+      _orgIds = ids; _orgIdsAt = now; _orgIdsFailAt = 0;
+    } catch (e) {
+      if (e?.name === "AWSOrganizationsNotInUseException") {
+        _orgIds = new Set(); _orgIdsAt = now; _orgIdsFailAt = 0;   // 部署账号不在任何组织里
+      } else {
+        _orgIdsFailAt = now;
+        return null;
+      }
+    }
+  }
+  return _orgIds.has(id);
 }
 
 /** 按 accountId 拿一份新鲜的临时凭证（不复用缓存的 credentials 对象，因为那些可能

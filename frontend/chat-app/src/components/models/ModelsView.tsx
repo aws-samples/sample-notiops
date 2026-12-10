@@ -42,7 +42,8 @@ import SaveBar, { type SaveBarState } from "./SaveBar";
 
 type Msg = { ok: boolean; text: string };
 /** 一次来源测试：结果 + 测的是哪一条（换了默认模型就不再算数）。 */
-type SrcProbe = { alias: string; model_id: string; result: string };
+/** `key`：测的是抽屉里**还没保存**的 Bedrock API Key 时，记下是哪一把（判断「保存的就是测过的那把」用）。 */
+type SrcProbe = { alias: string; model_id: string; result: string; key?: string };
 /** 抽屉；`from` = 关闭后焦点回到哪个元素（id）。从 ⋯ 菜单打开的回到该行 ⋯，点名称打开的回到名称。 */
 type DrawerState = { kind: "model"; alias: string; from: string } | { kind: "gateway" } | { kind: "api_key" } | { kind: "audit" } | null;
 /** 挑选器；`from` 同上（「+ 添加模型」/ 网关抽屉里的「管理网关模型」）。 */
@@ -311,10 +312,15 @@ export default function ModelsView() {
     const m = models.find((x) => x.alias === defaults[src]);
     if (!m) return;
     setSrcTesting((p) => [...p.filter((x) => x !== src), src]);
-    const record = (result: string) => setSrcResults((p) => ({ ...p, [src]: { alias: m.alias, model_id: m.model_id, result } }));
+    // 🔴 「先测再存」（2026-11）：Key 抽屉里填了还没保存的 Key → 测**这把**。原来只能测已保存的，
+    //    按钮要先保存才能点；而保存立即生效，一把错 Key 存进去（它又正好在用）对话就全断了。
+    const unsaved = src === "api_key" ? apiKey.trim() : "";
+    const record = (result: string) => setSrcResults((p) => ({ ...p,
+      [src]: { alias: m.alias, model_id: m.model_id, result, ...(unsaved ? { key: unsaved } : {}) } }));
     try {
       const r = await testLlmModel({ model_id: m.model_id, kind: m.kind, region: m.region || undefined,
-                                     ...(src === "gateway" ? {} : { source: src }) });
+                                     ...(src === "gateway" ? {} : { source: src }),
+                                     ...(unsaved ? { api_key: unsaved } : {}) });
       record(r.result);
       if (r.result === "ok") setSaveFail((f) => (f?.probe?.source === src ? null : f));
     } catch { record("error"); } finally { setSrcTesting((p) => p.filter((x) => x !== src)); }
@@ -325,12 +331,15 @@ export default function ModelsView() {
     setSaving(true); setKeyMsg(null);
     try {
       await putBedrockKey(clear ? { clear: true } : { api_key: apiKey.trim() });
+      // 保存的正是刚才测过的那把（还没保存时测的）→ 那条「测试默认模型」的结果留着，它说的就是现在这把。
+      const tested = srcResults.api_key;
+      const keepTested = !clear && tested?.key === apiKey.trim() ? tested : undefined;
       setApiKey("");
       // 换了凭证，页面上那批测试结果就不再代表现在的状况 —— 清掉（只清 Bedrock 条目：网关条目不经这把 Key）。
       setKeyMsg({ ok: true, text: `${t("admin.models.saved")} · ${t("admin.models.keyChangedRetest")}` });
       setResults((p) => Object.fromEntries(Object.entries(p).filter(([a]) => models.some((m) => m.alias === a && isGateway(m)))));
       setProbeCred("");
-      setSrcResults((p) => ({ ...p, api_key: undefined }));
+      setSrcResults((p) => ({ ...p, api_key: keepTested ? { ...keepTested, key: undefined } : undefined }));
       // 凭证换了：上一次保存失败的结论不再代表现在（失败态让位，保存条回到「保存」）。
       setSaveFail(null);
       refreshCreds();
@@ -521,6 +530,7 @@ export default function ModelsView() {
         <ApiKeyDrawer cfg={cfg} keyVal={apiKey} setKey={setApiKey} saving={saving} locked={draftLock} msg={keyMsg} inUse={keyInUse}
           models={models} defaultAlias={defaults.api_key} onDefault={(a) => setDefault("api_key", a)} onSave={saveKey}
           testResult={srcResult("api_key")} testing={srcTesting.includes("api_key")} onTest={() => testSource("api_key")}
+          testedUnsaved={Boolean(srcResults.api_key?.key) && srcResults.api_key?.key === apiKey.trim()}
           returnFocus={() => document.getElementById("src-settings-api_key")}
           onClose={() => { setDrawer(null); setKeyMsg(null); }} />
       )}

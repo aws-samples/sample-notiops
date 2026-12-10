@@ -74,7 +74,8 @@ _broken_until = 0.0
 
 # 降级链（用户明确要求：CUR 出问题不许阻断整个工具）。这段话跟着**每一个**错误返回给
 # LLM —— 因为工具返回值是模型唯一必然读到的地方（系统提示可能被长历史挤压/被 skill 覆盖）。
-# 三层：客户 CUR（行级、多 payer）→ CE 官方成本工具（聚合、部署账号）→ call_aws/aws_readonly
+# 三层：客户 CUR（行级、多 payer）→ CE 官方成本工具（聚合；部署账号是组织管理账号时 = 组织合并
+# 口径，审查 B-7）→ call_aws/aws_readonly
 # （任意只读 AWS API）。同时要求**说清口径变了**：静默换数据源比报错更危险（数字对不上账单）。
 _FALLBACK = (
     "FALL BACK, do not give up: customer-CUR (line-item) data is unavailable right now. "
@@ -83,8 +84,11 @@ _FALLBACK = (
     "call_aws (or aws_readonly for a member account) to read the facts directly, read-only. "
     "Then answer with whatever you could get, and state plainly in the user's language that "
     "line-item CUR detail was unavailable, which source you used instead, and that the "
-    "numbers are therefore aggregate/deployment-account scope and may not reconcile with the "
-    "invoice. Never present CE numbers as CUR line-item numbers, and never invent numbers."
+    "numbers are therefore aggregate and may not reconcile with the invoice. If the "
+    "deployment account is the Organizations management account, unfiltered CE numbers are "
+    "the whole organization's consolidated cost: filter by LINKED_ACCOUNT for a single "
+    "account or say the scope is org-wide. Never present CE numbers as CUR line-item "
+    "numbers, and never invent numbers."
 )
 
 
@@ -190,10 +194,13 @@ def get_tools():
         Bedrock tokens, credits, extended support, EDP, tag/LOB splits, MoM attribution,
         or any number that must reconcile with the invoice. Use CE tools instead for:
         optimization recommendations, rightsizing, budgets, pricing lookups, or quick
-        aggregate trends of THIS deployment account. Note: these CUR tools query the
-        CUR table configured in the backend (may be a customer's multi-payer table —
-        answers are independent of the chat's account context); CE tools only see the
-        deployment account. Returns tool names + params; then call_cost_tool.
+        aggregate trends. Note: these CUR tools query the CUR table configured in the
+        backend (may be a customer's multi-payer table — answers are independent of the
+        chat's account context). CE tools see what the CALLING account sees: when the
+        deployment account is the AWS Organizations management account, unfiltered CE
+        numbers are the WHOLE ORGANIZATION's consolidated cost — filter by
+        LINKED_ACCOUNT=<account id> for one account, or say the numbers are org-wide.
+        Returns tool names + params; then call_cost_tool.
         If this returns an "error"/"fallback" field, the CUR source is down — follow the
         fallback: answer via the CE tools, then call_aws, and say the source changed."""
         if _breaker_open():

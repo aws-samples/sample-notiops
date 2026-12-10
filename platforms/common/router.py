@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 
 from core import nl_router
 from platforms.common import quoted_context
@@ -135,13 +136,108 @@ def decide(text: str) -> tuple[str, dict]:
     return kind, {}
 
 
-def dispatch(msg: ImMessage, caps, *, refusal_text: str = "") -> str:
+#: 「这句话里点名的账号」只对这几条生效 —— 它们是**按账号取数据**的能力。开关类命令
+#: （`/account` / `/agent` / …）和帮助不需要：`/account 677…` 本身就是在切账号。
+#: `investigate_status`（2026-11-05 审查 B-3）：「677 那条调查到哪了」原来点名不生效。
+#: 那条路径另外还会先查调查**实际所在**的账号（`inv_status.describe`），点名只是兜底。
+MENTION_AWARE_KINDS: frozenset[str] = frozenset({"chat", "investigate", "investigate_status",
+                                                 "case"})
+
+#: 带案例号的案例命令：点名只在**案例号之前**的命令头里找（审查 B-4）。
+_CASE_ID_COMMANDS: frozenset[str] = frozenset({"case_reply", "case_resolve", "case_view",
+                                              "case_analyze"})
+
+
+def _case_create_mention(text: str, mention_resolver) -> tuple[str, str, tuple[int, int] | None]:
+    """开案例：只认「在 X 账号开 / open a case in account X」里的点名。→ (账号, 部署账号, 片段位置)。
+
+    每个候选片段单独问一次注册表；命中**不止一个**账号就不认（与 `mentioned_account` 同一个
+    「不猜」口径）。
+    """
+    hits: dict[str, tuple[int, int]] = {}
+    deploy = ""
+    for span in nl_router.case_account_phrases(text):
+        acct, deploy = mention_resolver(text[span[0]:span[1]])
+        if acct:
+            hits.setdefault(acct, span)
+    if len(hits) != 1:
+        return "", deploy, None
+    acct, span = next(iter(hits.items()))
+    return acct, deploy, span
+
+
+def apply_mentioned_account(msg: ImMessage, kind: str, kwargs: dict,
+                            mention_resolver) -> tuple[ImMessage, dict]:
+    """这句话里点名了一个已启用账号 → **这一轮**改问它（2026-11-05 客户反馈）。
+
+    客户配了七八个账号，问的往往不是会话当前那个（默认是部署账号）：「看下 677 账号的
+    EC2」原来会被原样交给部署账号的 DevOps Agent，DevOps Agent 只能反问"677 是哪个账号"。
+    现在 NotiOps 先确定性地认出账号（`core.im_accounts.mentioned_account`：完整号码 /
+    紧挨「账号」的号码前缀 / Web 上登记的账号名，**不唯一就不认**），把这一轮的
+    `account_id` 换成它；**不写偏好** —— 下一句不点名就回到会话账号，落款会说清这一点。
+
+    顺带修一个误判：「帮我在 444455556666 开个案例」里那串 12 位号码原来会被当成**案例号**
+    （`_CASE_ID_RE` 是 `\\d{6,}`）。点名出来的账号号如果正好就是 `case_id`，清掉它。
+
+    案例命令**不对整句**找点名（2026-11-05 审查 B-4）：回复正文里提到别的账号是很自然的
+    写法（`/回复案例 <号> 我们在账号 677… 上也复现了`），原来整条回复被改发到 677。
+      · 带案例号的 reply / resolve / view / analyze：只看案例号**之前**的命令头；
+      · `case_create`：只认「在 X 账号开」这类指定句式，并把那一截从主题里剪掉（审查 B-5）；
+      · `case_list`：整句（「列出 677 账号的案例」整句都是在说账号）。
+    """
+    if mention_resolver is None or kind not in MENTION_AWARE_KINDS:
+        return msg, kwargs
+    text = msg.text or ""
+    command = kwargs.get("command") if kind == "case" else ""
+    try:
+        if command in _CASE_ID_COMMANDS and kwargs.get("case_id"):
+            cid = kwargs["case_id"]
+            i = text.find(cid)
+            acct, deploy = mention_resolver(text[:i] if i >= 0 else text)
+            if not acct:
+                # 识别器把账号号当成了案例号（「查看 444455556666」）：案例号本身就是一个已启用
+                # 账号的完整号码 → 按点名账号处理，案例号在下面清掉（改动前的行为）。
+                whole, deploy = mention_resolver(cid)
+                acct = whole if whole == cid else ""
+        elif command == "case_create":
+            body = str(kwargs.get("text") or "")
+            acct, deploy, span = _case_create_mention(body, mention_resolver)
+            if acct and span:
+                # 只并掉剪口处多出来的空格，正文里的换行原样留着（钉钉草稿正文就是它）。
+                cut = re.sub(r"[ \t]{2,}", " ", body[:span[0]] + " " + body[span[1]:])
+                kwargs = {**kwargs, "text": cut.strip()}
+        else:
+            acct, deploy = mention_resolver(text)
+    except Exception as e:                        # noqa: BLE001 — 认不出就按会话账号走
+        logger.warning("router: mention_resolver failed: %s", type(e).__name__)
+        return msg, kwargs
+    if not acct:
+        return msg, kwargs
+    if kind == "case" and kwargs.get("case_id") == acct:
+        kwargs = {**kwargs, "case_id": ""}
+        # 与 `nl_router.parse_command` 同一条规则：这四条没有案例号就先列出来让用户挑。
+        if kwargs.get("command") in _CASE_ID_COMMANDS:
+            kwargs["command"] = "case_list"
+    normalized = "" if acct == deploy else acct
+    if normalized == (msg.account_id or ""):
+        return msg, kwargs
+    logger.info("router: account named in the message overrides the session account "
+                "for this turn (kind=%s)", kind)
+    return replace(msg, account_id=normalized, account_from_mention=True), kwargs
+
+
+def dispatch(msg: ImMessage, caps, *, refusal_text: str = "",
+             mention_resolver=None) -> str:
     """决策 + 调用平台能力。返回实际走到的 ``kind``（日志/测试用）。
 
     `refusal_text` 是被二道门拦下时要回的那句话（由调用方按 locale 从 i18n 取，
     这一层不碰文案）。空串 = 不拦（仅用于单测）。
+
+    `mention_resolver(text) -> (点名的账号号, 部署账号号)`：三个平台的 worker 传
+    `im_accounts.resolve_mention`。不传（单测）= 不做点名识别，这一层保持零 AWS 依赖。
     """
     kind, kwargs = decide(msg.text)
+    msg, kwargs = apply_mentioned_account(msg, kind, kwargs, mention_resolver)
 
     # 二道门：只拦"要求做变更 / prompt injection"，且**不拦命令类**——`/model`、`/help`
     # 这些根本不会到 agent 那边去，拦了只是无端制造困惑。

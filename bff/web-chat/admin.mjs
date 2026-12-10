@@ -10,7 +10,7 @@ import {
 } from "@aws-sdk/client-cognito-identity-provider";
 import { genTempPassword, validEmail, emailUsedBy } from "./passwords.mjs";
 import { allNodes, toggleableTabs } from "./capabilities.mjs";
-import { PRESET_ROLES, DEFAULT_GROUP_ROLE_MAP, matchesAny } from "./authz.mjs";
+import { PRESET_ROLES, DEFAULT_GROUP_ROLE_MAP, matchesAny, envConfigured } from "./authz.mjs";
 import {
   listRoles as storeListRoles, getRole, putRole, deleteRole,
   getUserPerm, putUserPerm, listUserPerms, countUsersWithRole, deleteUserPerm,
@@ -35,6 +35,9 @@ export function apiAllCapabilities() {
     key: n.key, level: n.level, parent: n.parent || null,
     title_zh: n.title_zh, title_en: n.title_en,
     alwaysOn: !!n.alwaysOn, adminOnly: !!n.adminOnly,
+    // 依赖的外部数据源没配（requiresEnv，与 visibleTree 同一个判据）：角色编辑照常列出这个节点，
+    // 管理页据此隐藏对应的设置入口（一键部署没有安全表 → 「安全服务」不出现）。
+    ...(envConfigured(n.requiresEnv) ? {} : { unavailable: true }),
   }));
 }
 

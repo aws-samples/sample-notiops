@@ -697,7 +697,9 @@ export default function InspectionDashboardPanel({
                 🔴 上一版 `hasJudgment` 读了 `row.da_verdict` 却从不渲染它：
                    列表卡片有译名，点开详情反而少了这一行，客户要自己从
                    1~3KB 正文里找 `**verdict**: warm_up` 这种机器串。 */}
-            {state === "ok" && row.da_verdict && (
+            {/* ⚠️ 高负载页不显示分类词（2026-11，客户原话「你凭什么帮客户定义」）——
+                那一页读 AI 的原话；这里只剩闲置 / 配置检查在用。 */}
+            {state === "ok" && row.da_verdict && row.kind !== "high_load" && (
               <div style={{ marginBottom: 8, fontSize: 12.5 }}>
                 <span style={{ color: C.muted }}>{t("insp.field.verdict")} </span>
                 <b title={row.da_verdict}>{verdictLabel(row.da_verdict, t)}</b>

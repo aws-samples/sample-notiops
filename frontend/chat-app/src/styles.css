@@ -1866,7 +1866,13 @@ a.actbtn { text-decoration: none; display: inline-block; line-height: normal; }
 .rt-muted { color: var(--muted); }
 .rt-warn { color: var(--orange); }
 .rt-dialog { width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 48px); display: flex; flex-direction: column; }
-.rt-form { padding: 4px 20px 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+/* 🔴 `.cz-dialog-head` 自己不带 padding —— 每个用它的弹窗都在自己的修饰类里补（.cz-dialog-up /
+   .cz-dialog-pub 同一写法）。定时任务弹窗漏了这一条，标题和关闭按钮贴在弹窗左上角（2026-11 截图）。
+   左右 24px 与底部按钮栏（.cz-dialog-foot）对齐。 */
+.rt-dialog .cz-dialog-head { padding: 20px 24px 16px; border-bottom: 1px solid var(--line); align-items: center; }
+.rt-dialog .cz-dialog-title { display: flex; align-items: center; gap: 9px; }
+.rt-dialog .cz-dialog-title svg { color: var(--orange2); flex-shrink: 0; }
+.rt-form { padding: 18px 24px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
 .rt-field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); min-width: 0; flex: 1; }
 .rt-field > span:first-child { font-weight: 600; color: var(--text); }
 .rt-field input, .rt-field select, .rt-field textarea { font: inherit; font-size: 13.5px; color: var(--text); background: var(--page); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
@@ -1877,8 +1883,13 @@ a.actbtn { text-decoration: none; display: inline-block; line-height: normal; }
 .rt-days { display: flex; gap: 6px; flex-wrap: wrap; }
 .rt-day { min-width: 38px; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--page); color: var(--text); cursor: pointer; font-size: 12.5px; }
 .rt-day.on { border-color: var(--orange); background: rgba(255,153,0,.12); font-weight: 700; }
-.rt-adv summary { cursor: pointer; font-size: 12.5px; color: var(--muted); }
-.rt-adv[open] summary { margin-bottom: 8px; }
+/* 「起止日期（可选）」：按内容宽度，不再整行一条 —— 鼠标点一下时浏览器的焦点框会拉满整行，
+   看起来像一个空输入框（2026-11 截图）。键盘聚焦仍有焦点框（:focus-visible）。 */
+.rt-adv summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--muted); width: fit-content; padding: 2px 0; border-radius: 4px; }
+.rt-adv summary:hover { color: var(--text); }
+.rt-adv summary:focus { outline: none; }
+.rt-adv summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.rt-adv[open] summary { margin-bottom: 10px; }
 .cz-rt-btn { color: var(--muted); }
 @media (max-width: 768px) {
   .rt-panel { padding: 16px 12px 80px; }

@@ -376,7 +376,7 @@ def test_config_invariants():
     _check("credential_mode within enum",
            SEED["credential_mode"] in ("iam", "api_key"), SEED["credential_mode"])
     backend = SEED.get("backend_tasks", {})
-    for task in ("phd_translate", "devops_report_summarize"):
+    for task in ("phd_translate", "devops_report_summarize", "security_digest_summarize"):
         val = backend.get(task)
         _check(f"backend task {task!r} is null or an enabled alias",
                val is None or (val in MODELS and MODELS[val]["enabled"]), str(val))

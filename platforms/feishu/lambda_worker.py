@@ -30,7 +30,7 @@ from core import ddb_state
 from core import i18n
 from core import im_accounts
 from core import locale_resolver
-from platforms.common import lambda_deadline, quoted_context, router
+from platforms.common import lambda_deadline, quoted_context, router, security_hook
 from platforms.common.im_types import ImMessage
 from platforms.feishu import bot_identity
 from platforms.feishu.app import feishu_utils
@@ -159,6 +159,11 @@ def _handle_message(event_dict: dict) -> None:
     # 标记 thread 为 bot-active，后续 follow-up 不需要再 @
     ddb_state.mark_bot_thread(PLATFORM, im.root_message_id or im.message_id)
 
+    # 安全日报命令（`#1201-3 是什么` / `忽略 …` / `确认`）：只在日报群里、只认固定写法，
+    # 认不出就返回 False，消息原样往下走（见 platforms/common/security_hook.py）。
+    if security_hook.maybe_handle(im, _CAPS, platform=PLATFORM):
+        return
+
     # 命令用 `_pre_locale`；非命令类再做 auto-detect + lock（`resolve` 带 text 版本）
     from core import nl_router
     route = nl_router.classify(im.text)
@@ -189,6 +194,8 @@ def _handle_message(event_dict: dict) -> None:
     router.dispatch(
         im, _CAPS,
         refusal_text=i18n.t("out_of_scope.change_request", im.locale),
+        # 这句话里点名了别的已启用账号 → 这一轮改问它（不改会话设置）。
+        mention_resolver=im_accounts.resolve_mention,
     )
 
 
@@ -290,6 +297,9 @@ def _handle_card_action(event_dict: dict) -> None:
     if action_tag.startswith("im_"):
         _handle_im_action(event, action_tag, action_value)
         return
+    if action_tag.startswith("sec_"):
+        _handle_security_action(event, action_tag, action_value)
+        return
 
     from platforms.feishu.app import main as feishu_main
 
@@ -333,6 +343,38 @@ def _handle_card_action(event_dict: dict) -> None:
                              action_tag, _THREAD_JOIN_TIMEOUT)
         except RuntimeError as e:
             logger.warning("card_action: join failed: %s", type(e).__name__)
+
+
+def _handle_security_action(event: P2CardActionTrigger, action_tag: str,
+                            action_value: dict) -> None:
+    """安全日报卡片上的按钮（`sec_explain` / `sec_ignore_hint` / `sec_confirm` / `sec_cancel`）。
+
+    日报卡和汇总卡都发在群里，所以 `is_direct=False`：回复进被点那张卡的话题。不走
+    `_action_message`：那里要额外查两次会话账号偏好，这几个按钮用不上。
+    """
+    ctx = getattr(event.event, "context", None)
+    op = getattr(event.event, "operator", None)
+    chat_id = getattr(ctx, "open_chat_id", "") or ""
+    message_id = getattr(ctx, "open_message_id", "") or ""
+    user_id = getattr(op, "open_id", "") or ""
+    if not chat_id or not message_id:
+        logger.warning("security action %s: no chat/message id — dropped", action_tag)
+        return
+    pre_locale, _ = locale_resolver.resolve(
+        user_id=user_id, platform=PLATFORM, is_dm=False, thread_root_id="", text="",
+    )
+    im = ImMessage(
+        platform=PLATFORM, event_id=getattr(event.header, "event_id", "") or "",
+        chat_id=chat_id, user_id=user_id, message_id=message_id, root_message_id=message_id,
+        is_direct=False, mentioned=True, locale=pre_locale,
+    )
+    if not security_hook.maybe_handle_action(im, _CAPS, platform=PLATFORM, action=action_tag,
+                                             value=action_value):
+        logger.info("security action %s: not handled", action_tag)
+        return
+    # 回复落在被点那张卡的话题里：再登记一次机器人话题（飞书默认只推 @ 机器人的消息，提示里写的是「@机器人」）。
+    # 日报卡发出时登记过，但 24 小时就过期，隔天点按钮时话题里不 @ 就收不到了。
+    ddb_state.mark_bot_thread(PLATFORM, message_id)
 
 
 def _handle_im_action(event: P2CardActionTrigger, action_tag: str,

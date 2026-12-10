@@ -85,7 +85,7 @@ _FINAL_TITLES = {
 
 def usage_footer(locale: str, *, agent: str = "devops", usage=None,
                  account: str = "", deploy: str = "",
-                 employee: str = "") -> str:
+                 employee: str = "", account_mentioned: bool = False) -> str:
     """落款 —— 实现在 `platforms.common.im_footer`，**三个平台共用同一份**。
     这里只保留入口，理由同另外两家：`caps.py` 的纯文本兜底路径直接调它。
 
@@ -94,14 +94,15 @@ def usage_footer(locale: str, *, agent: str = "devops", usage=None,
     """
     return im_footer.usage_footer(locale, agent=agent, usage=usage,
                                   account=account, deploy=deploy,
-                                  employee=employee)
+                                  employee=employee,
+                                  account_mentioned=account_mentioned)
 
 
 def answer_text(reply: str, locale: str, *,
                 steps=None, state: str = "final", elapsed: int = 0,
                 report_url: str = "", sources=None,
                 agent: str = "devops", usage=None,
-                account: str = "", deploy: str = "",
+                account: str = "", deploy: str = "", account_mentioned: bool = False,
                 employee: str = "") -> tuple[str, str]:
     """对话问答的答案消息 → `(title, markdown)`。
 
@@ -142,7 +143,8 @@ def answer_text(reply: str, locale: str, *,
     parts.extend(["", "---", "",
                   usage_footer(locale, agent=agent, usage=usage,
                                account=account, deploy=deploy,
-                               employee=employee)])
+                               employee=employee,
+                                             account_mentioned=account_mentioned)])
     return title, "\n".join(parts)
 
 

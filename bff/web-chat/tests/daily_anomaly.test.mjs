@@ -69,9 +69,13 @@ const PY = readFileSync(
   const INDEX = readFileSync(join(HERE, "..", "index.mjs"), "utf8");
   const FINOPS = readFileSync(join(HERE, "..", "finops.mjs"), "utf8");
   const seg = INDEX.slice(INDEX.indexOf('path.endsWith("/finops/dashboard")'));
+  // `visibleWithDeploy()` = visibleAccountSet(sub, groups, eff) ∪ 部署账号（2026-11-05 审查 A-4：
+  // 受限用户的可见集合里没有部署账号，部署账号自己的行被滤掉）。两种写法都算接上了。
   ok("/finops/dashboard 计算并传 visible",
-    /visibleAccountSet\(sub, groups, eff\)/.test(seg.slice(0, 600))
+    /visibleAccountSet\(sub, groups, eff\)|visibleWithDeploy\(\)/.test(seg.slice(0, 600))
     && /getFinopsDashboard\(q\.account \|\| "", \{ visible: /.test(seg.slice(0, 700)));
+  ok("visibleWithDeploy 由 visibleAccountSet(sub, groups, eff) 并部署账号得来",
+    /const visibleWithDeploy = async \(\) =>\s*withDeploymentAccount\(await visibleAccountSet\(sub, groups, eff\), GATE_DEPLOY_ACCOUNT\)/.test(INDEX));
   ok("finops.mjs 把 visible 透传给 getDailyAnomalies",
     /getDailyAnomalies\(accountId, \{ visible \}\)/.test(FINOPS));
   ok("dailyAnomaly 不在 orgOnlySections（它是真的账号级口径）",

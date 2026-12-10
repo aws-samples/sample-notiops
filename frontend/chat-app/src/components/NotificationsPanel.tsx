@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useT, useLocale } from "../i18n";
 import {
   listNotifications, markRead, getHealthDashboard, getHealthEventDetail,
@@ -93,15 +93,20 @@ function detailContext(d: HealthEventDetail): string {
  * (上下文最全);拉取中禁用按钮,失败回退到摘要级信息。
  */
 function HealthEventCard({
-  e, locale, t, tpl, onInvestigate, onAsk,
+  e, locale, t, tpl, onInvestigate, onAsk, viewAccount = "",
 }: {
   e: HealthEvent;
   locale: string;
   t: (k: string) => string;
   tpl: (k: string, v: Record<string, string | number>) => string;
-  onInvestigate: (query: string, title: string) => void;
-  onAsk: (query: string) => void;
+  onInvestigate: (query: string, title: string, opts?: { account?: string }) => void;
+  onAsk: (query: string, opts?: { account?: string }) => void;
+  /** 看板当前的账号视角（空 = 部署账号 / org 视图）。 */
+  viewAccount?: string;
 }) {
+  // 这条事件属于哪个账号（2026-11-05 审查 A-1 / A-2）：org 视图下是事件自己的受影响账号，
+  // 成员视角下是看板账号。详情要按它取（部署账号凭证取不到成员事件），调查也派到它。
+  const eventAccount = e.account || viewAccount || "";
   const sev = healthSeverity(e.category);
   const [expanded, setExpanded] = useState(false);
   const [detail, setDetail] = useState<HealthEventDetail | null>(null);
@@ -112,7 +117,7 @@ function HealthEventCard({
   const ensureDetail = async (): Promise<HealthEventDetail | null> => {
     if (detail) return detail;
     setLoading(true); setFailed(false);
-    const d = await getHealthEventDetail(e.arn);
+    const d = await getHealthEventDetail(e.arn, eventAccount);
     setLoading(false);
     if (!d || d.available === false) { setFailed(true); return null; }
     setDetail(d);
@@ -142,7 +147,7 @@ function HealthEventCard({
         + `2) Then list my account's resources for the affected service (${svc}) in ${region};\n`
         + `3) Cross-reference to produce a "likely affected resources" list (ID/name, type, region);\n`
         + `4) Give targeted next-step recommendations. Read-only; do not modify any resource.`;
-    onInvestigate(q, e.eventTypeCode);
+    onInvestigate(q, e.eventTypeCode, { account: eventAccount || undefined });
   };
 
   // 「就此提问」：拉详情后起一个**普通会话**(topic=general)问"这事件是什么、要不要管"。
@@ -171,7 +176,7 @@ function HealthEventCard({
         + `4) If action is needed, the usual approach for this class of ${svc} event and what to watch out for.\n`
         + `Explanation and judgement only -- no need to enumerate resources in my account; `
         + `for "which of my resources are affected" use the Investigate button on the card.`;
-    onAsk(q);
+    onAsk(q, { account: eventAccount || undefined });
   };
 
   return (
@@ -259,8 +264,9 @@ function InboxEventCard({
   t: (k: string) => string;
   // opts.deep=true 表示这条正文是后端给 DevOps Agent 准备的调查描述（dispatchQuery），
   // 接收方应把新会话的「深度调查（直连）」开关一起打开。见 types.ts:deepDiveTogglesFor。
-  onInvestigate: (query: string, title: string, opts?: { deep?: boolean }) => void;
-  onAsk: (query: string) => void;
+  onInvestigate: (query: string, title: string, opts?: { deep?: boolean; account?: string }) => void;
+  /** `opts.account` = 事件所属账号（2026-11-05 审查 A-2）：宿主据此决定新会话问哪个账号。 */
+  onAsk: (query: string, opts?: { account?: string }) => void;
   /** 定时任务的通知：负责人本人可以直接打开那次运行的会话（会话按人存，别人打不开）。 */
   onOpenConversation?: (id: string) => void;
   currentUsername?: string;
@@ -280,10 +286,12 @@ function InboxEventCard({
           <span className="notif-time">{fmtTime(n.ts, locale)}</span>
         </div>
         <div className="notif-card-title">{n.title}</div>
-        {(n.resource || n.region) && (
+        {(n.resource || n.region || n.account) && (
           <div className="notif-card-meta">
             {n.resource && <span className="notif-res" title={n.resource}>{n.resource}</span>}
             {n.region && <span className="notif-region">{n.region}</span>}
+            {/* 事件属于哪个账号（审查 A-2）：多账号部署里不写出来，点「深入调查」时看不出会查哪个账号。 */}
+            {n.account && <span className="notif-region" title={n.account}>{n.account}</span>}
           </div>
         )}
         {expanded && hasDetail && (
@@ -306,11 +314,11 @@ function InboxEventCard({
             </>
           ) : (
             <button className="notif-act primary"
-                    onClick={() => onInvestigate(n.dispatchQuery || n.title, n.title, { deep: true })}>
+                    onClick={() => onInvestigate(n.dispatchQuery || n.title, n.title, { deep: true, account: n.account || undefined })}>
               <IconInvestigate size={14} /> {t("notif.investigate")}
             </button>
           )}
-          <button className="notif-act" onClick={() => onAsk(`${n.title}\n\n${n.description || ""}`)}>
+          <button className="notif-act" onClick={() => onAsk(`${n.title}\n\n${n.description || ""}`, { account: n.account || undefined })}>
             <IconWhatsNew size={14} /> {t("notif.ask")}
           </button>
           {n.consoleUrl && (
@@ -335,8 +343,9 @@ export default function NotificationsPanel({
   onOpenConversation, currentUsername = "",
 }: {
   // 第三个参数见 InboxEventCard：deep=true → 新会话要开「深度调查（直连）」。
-  onInvestigate: (query: string, title: string, opts?: { deep?: boolean }) => void;
-  onAsk: (query: string) => void;
+  onInvestigate: (query: string, title: string, opts?: { deep?: boolean; account?: string }) => void;
+  /** `opts.account` = 事件所属账号（2026-11-05 审查 A-2）：宿主据此决定新会话问哪个账号。 */
+  onAsk: (query: string, opts?: { account?: string }) => void;
   onLoaded?: () => void;
   can?: (key: string) => boolean;
   /** 多账号：Health/EOS 区按该账号视角（空 = org 汇总/部署账号） */
@@ -374,6 +383,19 @@ export default function NotificationsPanel({
   const [eosData, setEosData] = useState<EosDashboardData | null>(null);
   const [eosLoading, setEosLoading] = useState(false);
 
+  // 🔴 Health 请求按序号收结果（2026-11-05 多账号审查 A-8(b)）：org 视图那次最慢
+  //    （DescribeEventsForOrganization + 最多 30 次 DescribeAffectedAccountsForOrganization），从
+  //    org 视图快速切到成员账号时，后返回的 org 结果把成员视角盖掉 —— 677 视角下显示全组织事件。
+  //    只认最后一次发出的请求。
+  const healthSeq = useRef(0);
+  const fetchHealth = () => {
+    const my = ++healthSeq.current;
+    setHealthLoading(true);
+    getHealthDashboard(accountId)
+      .then((h) => { if (my === healthSeq.current) { setHealth(h); setHealthLoading(false); } })
+      .catch(() => { if (my === healthSeq.current) setHealthLoading(false); });
+  };
+
   const load = () => {
     setLoading(true);
     listNotifications().then((r) => {
@@ -384,8 +406,7 @@ export default function NotificationsPanel({
       setInboxBySource(r.bySource ?? null);
       setLoading(false);
     }).catch(() => { setInboxFailed(true); setLoading(false); });
-    setHealthLoading(true);
-    getHealthDashboard(accountId).then((h) => { setHealth(h); setHealthLoading(false); }).catch(() => setHealthLoading(false));
+    fetchHealth();
   };
 
   useEffect(() => {
@@ -438,8 +459,7 @@ export default function NotificationsPanel({
   useEffect(() => {
     // 账号切换 → EOS + Health 数据失效重取
     setEosData(null);
-    setHealthLoading(true);
-    getHealthDashboard(accountId).then((h) => { setHealth(h); setHealthLoading(false); }).catch(() => setHealthLoading(false));
+    fetchHealth();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId]);
 
@@ -463,13 +483,10 @@ export default function NotificationsPanel({
 
   /** Health 三处（服务/账户/计划变更）共用的「没问到」判定。`reason === "error"` = 后端抛异常。 */
   const healthFailed = !health || health.ok === false || health.reason === "error";
-  const retryHealth = () => {
-    setHealthLoading(true);
-    getHealthDashboard(accountId).then((h) => { setHealth(h); setHealthLoading(false); }).catch(() => setHealthLoading(false));
-  };
+  const retryHealth = () => fetchHealth();
 
   const renderHealthEvent = (e: HealthEvent) => (
-    <HealthEventCard key={e.arn} e={e} locale={locale} t={t} tpl={tpl}
+    <HealthEventCard key={e.arn} e={e} locale={locale} t={t} tpl={tpl} viewAccount={accountId}
       onInvestigate={onInvestigate} onAsk={onAsk} />
   );
 

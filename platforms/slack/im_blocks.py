@@ -77,7 +77,7 @@ _FINAL_TITLES = {
 
 def usage_footer(locale: str, *, agent: str = "devops", usage=None,
                  account: str = "", deploy: str = "",
-                 employee: str = "") -> str:
+                 employee: str = "", account_mentioned: bool = False) -> str:
     """落款 —— 实现在 `platforms.common.im_footer`，**与飞书共用同一份**（不再是
     两份"逐字对齐"的副本；理由见那个模块的文件头）。这里只保留入口，因为 `caps.py`
     的纯文本兜底路径直接调它，而那个调用点是 Slack 自己的。
@@ -89,14 +89,15 @@ def usage_footer(locale: str, *, agent: str = "devops", usage=None,
     """
     return im_footer.usage_footer(locale, agent=agent, usage=usage,
                                   account=account, deploy=deploy,
-                                  employee=employee)
+                                  employee=employee,
+                                  account_mentioned=account_mentioned)
 
 
 def answer_blocks(reply: str, locale: str, *,
                   steps=None, state: str = "final", elapsed: int = 0,
                   report_url: str = "", sources=None,
                   agent: str = "devops", usage=None,
-                  account: str = "", deploy: str = "",
+                  account: str = "", deploy: str = "", account_mentioned: bool = False,
                   employee: str = "") -> list[dict]:
     """对话问答的答案消息 —— 「思考中」与「答完」**共用**这一份，三个 agent 也共用。
 
@@ -134,7 +135,8 @@ def answer_blocks(reply: str, locale: str, *,
     out.append(blocks.divider())
     out.append(blocks.context(usage_footer(locale, agent=agent, usage=usage,
                                           account=account, deploy=deploy,
-                                          employee=employee)))
+                                          employee=employee,
+                                             account_mentioned=account_mentioned)))
     btns: list[dict] = []
     if report_url and final:
         # url 按钮不产生回调，`action_id` 只用来占位。

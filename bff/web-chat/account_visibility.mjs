@@ -105,6 +105,42 @@ export async function visibleAccountSet(sub, cognitoGroups = [], eff = []) {
   return set;
 }
 
+/**
+ * `visibleAccountSet()` 的结果并上部署账号（2026-11-05 审查 A-4）。
+ *
+ * `visibleAccountSet` 只描述**成员账号**的可见性（见文件头：部署账号不受限制），
+ * 所以拿它做 `visible.has(id)` 过滤的数据层（巡检 / 成本异常 / 告警 …）会把部署账号
+ * 自己的行也滤掉 —— 受限用户的统一视图里部署账号的 finding 消失、「手动跑一轮」报
+ * 「没有账号 <部署账号> 的可见权限」。路由层把集合交给数据层**之前**过这一道。
+ * `"*"` 原样返回；`deploymentAccountId` 为空时不加（与改动前同一行为，不放宽）。
+ */
+export function withDeploymentAccount(vis, deploymentAccountId) {
+  if (vis === "*") return "*";
+  const out = new Set(vis || []);
+  const d = String(deploymentAccountId || "").trim();
+  if (d) out.add(d);
+  return out;
+}
+
+/**
+ * 下发给 agent runtime 的 `allowed_accounts`（2026-11-05 审查 A-3，P0）。
+ *
+ * 🔴 原来是 `vis === "*" ? "*" : [...vis].join(",")`。可见性记录 `accounts: []` 的语义是
+ *    「仅部署账号」，`join` 出来是空串，到了 `agentcore.mjs` 的 `allowedAccounts || "*"`
+ *    变成 `"*"` —— **最受限的用户在 agent 侧反而不受任何限制**：在对话里点名任意已接入
+ *    账号，agent 的 case 工具就按那个账号 AssumeRole 读工单。
+ *    另一面：受限到 `[677]` 的用户，下发的集合里没有部署账号，模型显式传部署账号号时被拒，
+ *    与「部署账号恒可见」相反。
+ * 现在：`"*"` 原样；否则 = 部署账号 ∪ 可见成员；一个都没有（拿不到部署账号号、也没有可见
+ * 成员）时返回 `"none"` 哨兵 —— 与 IM `core/im_accounts.allowed_accounts()` 同一个口径，
+ * 里面没有任何 12 位数字，agent 侧一律拒绝显式点名。**永不返回空串。**
+ */
+export function agentAllowedAccounts(vis, deploymentAccountId) {
+  if (vis === "*") return "*";
+  const ids = [...withDeploymentAccount(vis, deploymentAccountId)].filter(Boolean).sort();
+  return ids.length ? ids.join(",") : "none";
+}
+
 /** 单账号可见性判定（部署账号恒可见）。 */
 export async function isAccountVisible(accountId, sub, cognitoGroups, eff, deploymentAccountId) {
   const id = String(accountId || "").trim();

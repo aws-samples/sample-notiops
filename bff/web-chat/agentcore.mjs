@@ -45,7 +45,11 @@ export function buildRuntimePayload({ prompt, model, generation, locale, webSear
     now,
     topic: topic || "general",
     account_id: accountId || "",
-    allowed_accounts: allowedAccounts || "*",
+    // 🔴 只有**没传**（预热帧、老调用方）才是 "*"；传了空串不能翻成 "*"（2026-11-05 审查
+    //    A-3：「仅部署账号」的用户曾因此在 agent 侧不受任何限制）。空串 → "none" 哨兵。
+    //    正常路径由 `account_visibility.agentAllowedAccounts` 算好，永不为空串。
+    allowed_accounts: allowedAccounts === undefined || allowedAccounts === null
+      ? "*" : (String(allowedAccounts) || "none"),
     skill_id: skillId || "",
     skill_version: skillVersion || "",
     // 预热帧标记。只在真的预热时出现（JSON.stringify 丢弃 undefined）——

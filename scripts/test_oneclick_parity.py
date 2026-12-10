@@ -794,8 +794,11 @@ IM_WEBHOOK_PLATFORMS = ("feishu", "slack", "dingtalk")
 #:     im-core.ts 里 createIngressKeepAlive 是无条件调的，方式 A 不传名字就让 CFN 自动生成，
 #:     免得与 setup.sh 写死的 notiops-im-keepalive-* 在同一账号里撞名。功能本身由下面
 #:     「保活两条路径都有」那条断言守着 —— 这里放行名字，那里不许放行功能。
+#:   · securityTableName —— 安全日报只在方式 B 上有（`notiops-security` 表建在
+#:     NotiOpsBackendStack，一键部署的模板里没有这张表）。方式 A 不传，
+#:     im-core.ts 就不给 IM 函数 SECURITY_TABLE 和对应 IAM，IM 安全命令不出现。
 IM_ONECLICK_ONLY_PROPS = {"conditions"}
-IM_SETUP_ONLY_PROPS = {"progressRuleName", "keepAliveRuleName"}
+IM_SETUP_ONLY_PROPS = {"progressRuleName", "keepAliveRuleName", "securityTableName"}
 
 
 def _im_core_props(rel: str) -> set[str]:

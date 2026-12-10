@@ -296,6 +296,21 @@ describe("管理 → 模型（方案 A）", () => {
     expect(d.textContent).toContain(zh("admin.models.gw.clearInUse"));
   });
 
+  it("★★★ Key 抽屉「先测再存」：没保存过，框里填了 Key 就能测，测的是框里那把，不调保存", async () => {
+    // 2026-11：原来按钮要先保存才能点，而保存立即生效 —— Key 在用时一把错 Key 存进去对话就断了。
+    testSpy.mockImplementationOnce(async (b) => ({ model_id: b.model_id, result: "ok", credential: "api_key" }));
+    await openModels();
+    fireEvent.click(screen.getByLabelText(`${zh("admin.models.src.api_key")} ${zh("admin.models.src.settings")}`));
+    const d = screen.getByRole("dialog", { name: zh("admin.models.src.api_key") });
+    const test = btn(zh("admin.models.gw.testDefault"), d);
+    expect(test.disabled, "空框、没保存过 → 还不能测").toBe(true);
+    fireEvent.change(d.querySelector("#mdl-key")!, { target: { value: "  ABSKdraft-key-0001 " } });
+    expect(test.disabled).toBe(false);
+    fireEvent.click(test);
+    await waitFor(() => expect(testSpy).toHaveBeenCalled());
+    expect(testSpy.mock.calls[0][0]).toMatchObject({ source: "api_key", api_key: "ABSKdraft-key-0001" });
+    await waitFor(() => expect(d.textContent).toContain(zh("admin.models.key.testedUnsaved")));
+  });
   it("Key 抽屉：测试默认模型带 source=api_key；没配 Key 时禁用", async () => {
     CFG = baseCfg({ bedrock_api_key: { configured: true, last_4: "wxyz" } });
     testSpy.mockImplementationOnce(async (b) => ({ model_id: b.model_id, result: "ok", credential: "api_key" }));

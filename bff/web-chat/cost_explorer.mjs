@@ -27,6 +27,7 @@ let _cachedCeExpiry = 0;
 let _cachedPayerAccountId = "";
 
 async function _getCeClient() {
+  if (_scopeCe) return _scopeCe;   // 跨 Payer 成员：它自己的 CE（见 setAccountScope）
   const now = Date.now();
   if (_cachedCe && now < _cachedCeExpiry) return _cachedCe;
 
@@ -59,7 +60,15 @@ async function _getCeClient() {
 // LINKED_ACCOUNT 过滤出该账号的成本。GetAnomalies/RI-SP coverage/budgets 等
 // 不支持该过滤的板块保持组织级，由 finops.mjs 标注 orgOnlySections。
 let _acctScope = "";
-export function setAccountScope(accountId) { _acctScope = String(accountId || "").trim(); }
+// 选中的成员账号**不在** payer 的组织里（跨 Payer 接入）时，用成员自己的凭证读它自己的 CE
+// （2026-11-05 审查 C-1；判断在 cost_scope.mjs）。`LINKED_ACCOUNT` 过滤照样加。
+let _scopeCe = null;
+let _scopeSourceAccountId = "";
+export function setAccountScope(accountId, { credentials = null } = {}) {
+  _acctScope = String(accountId || "").trim();
+  _scopeCe = credentials ? new CostExplorerClient({ region: "us-east-1", credentials }) : null;
+  _scopeSourceAccountId = credentials ? _acctScope : "";
+}
 function scoped(input) {
   if (!_acctScope) return input;
   const dim = { Dimensions: { Key: "LINKED_ACCOUNT", Values: [_acctScope] } };
@@ -70,7 +79,7 @@ const CAU = (input) => new GetCostAndUsageCommand(scoped(input));
 const FC = (input) => new GetCostForecastCommand(scoped(input));
 
 export function currentPayerAccountId() {
-  return _cachedPayerAccountId;
+  return _scopeSourceAccountId || _cachedPayerAccountId;
 }
 
 function ymFirst(d) { return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-01`; }
@@ -218,13 +227,15 @@ export async function getTopMovers() {
   const comparisonStart = ymFirst(monthsAgo(1));
   const comparisonEnd = ymFirst(monthsAgo(0));
 
-  const r = await (await _getCeClient()).send(new GetCostAndUsageComparisonsCommand({
+  // `scoped()`：选中成员账号时按 LINKED_ACCOUNT 过滤（2026-11-05 审查 C-1 顺带：原来这一张不过滤，
+  // 成员视角下的 MoM 涨跌是全组织的，又不在 orgOnlySections 里，界面当成成员的数显示）。
+  const r = await (await _getCeClient()).send(new GetCostAndUsageComparisonsCommand(scoped({
     BaselineTimePeriod: { Start: baselineStart, End: baselineEnd },
     ComparisonTimePeriod: { Start: comparisonStart, End: comparisonEnd },
     MetricForComparison: "AmortizedCost", // SOP：摊销成本为主口径（按会计标准做了时序校正，避免预付/RI/SP 时点失真）
     GroupBy: [{ Type: "DIMENSION", Key: "SERVICE" }],
     MaxResults: 50,
-  }));
+  })));
 
   const rows = (r.CostAndUsageComparisons || []).map((c) => {
     const service = c.CostAndUsageSelector?.Dimensions?.Values?.[0] || c.CostAndUsageSelector?.Keys?.[0] || "Unknown";

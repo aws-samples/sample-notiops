@@ -270,6 +270,122 @@ def _account_arg_ok(text: str, rest: str) -> bool:
     return r == "" or r in ACCOUNT_ARG_WORDS or bool(_ACCT_ID_RE.match(r))
 
 
+# --- 自然语言切账号（0 token）-------------------------------------------------
+# 2026-11-05 客户反馈：七八个账号的部署里，切账号只认 `/account <12 位数字>`。没人会去背
+# 12 位号码，「切到 prod 账号」「切换到 444455556666」全被当成普通问题交给了部署账号的
+# DevOps Agent。这里只收**整句就是一个切换动作**的短句（锚定 ^…$），并且要么带
+# 「账号」这个词、要么目标是一串数字 —— 「切换到中文」「换成英文回答」不会被吃掉。
+# 解析出来的 arg 交给 `pref_commands.account_reply`，那边按 id / id 前缀 / 账号名去查。
+_ACCT_KW = r"(?:账号|帳號|账户|帳戶)"
+_SWITCH_VERB = r"(?:请|請|帮我|幫我)?\s*(?:切换|切換|切|换|換)(?:一下)?"
+_ARG_CHARS = r"[^\s，,。!！?？]"
+_ACCOUNT_SWITCH_NL: tuple[re.Pattern, ...] = (
+    # 切换账号 / 切换账号到 X
+    re.compile(rf"^{_SWITCH_VERB}\s*{_ACCT_KW}\s*(?:(?:到|成|至|为|為)?\s*(?P<arg>{_ARG_CHARS}{{1,40}}))?$"),
+    # 切到 X 账号 / 切换到 X 这个账号
+    re.compile(rf"^{_SWITCH_VERB}\s*(?:到|成|至)\s*(?P<arg>{_ARG_CHARS}{{1,40}}?)\s*"
+               rf"(?:这个|那个|這個|那個)?\s*{_ACCT_KW}$"),
+    # 切换到 444455556666 / 切到 677
+    re.compile(rf"^{_SWITCH_VERB}\s*(?:到|成|至)\s*(?P<arg>\d{{3,12}})$"),
+    # 切回部署账号 / 切回 677 账号 / 换回默认账号
+    re.compile(rf"^(?:请|請|帮我|幫我)?\s*(?:切换|切換|切|换|換)回\s*(?:到\s*)?"
+               rf"(?P<arg>{_ARG_CHARS}{{1,40}}?)\s*(?:这个|那个|這個|那個)?\s*{_ACCT_KW}$"),
+    re.compile(r"^switch\s+(?:the\s+)?account\s+to\s+(?P<arg>\S{1,40})$", re.IGNORECASE),
+    re.compile(r"^switch\s+to\s+(?:the\s+)?account\s+(?P<arg>\S{1,40})$", re.IGNORECASE),
+    re.compile(r"^switch\s+to\s+(?:the\s+)?(?P<arg>\S{1,40})\s+account$", re.IGNORECASE),
+    re.compile(r"^switch\s+to\s+(?P<arg>\d{3,12})$", re.IGNORECASE),
+)
+#: 「这句话里点名了哪个账号」的输入词表（消费方：`core/im_accounts.mentioned_account`）。
+#: 放在这里而不是 im_accounts：本模块是仓库里「供消费方做输入匹配的词表」之家，也是
+#: `scripts/lint_i18n.py` 的 CJK 允许清单成员。
+#: 账号名太泛时不参与点名匹配（会在大量普通问题里误触发）。
+ACCOUNT_NAME_STOPWORDS: frozenset[str] = frozenset({
+    "aws", "amazon", "account", "default", "main", "test",
+    "账号", "账户", "帐号", "帳號",
+})
+_MENTION_KW = r"(?:账号|帳號|账户|帳戶|帐号|account|acct)"
+#: 紧挨着「账号 / account」的 3~11 位数字（「677 账号」「account 677」）—— 当 id 前缀。
+#: 光秃秃的「677」不算：「过去 677 秒」这种数字太常见。
+ACCOUNT_MENTION_PREFIX_RES: tuple[re.Pattern, ...] = (
+    re.compile(rf"(?<!\d)(\d{{3,11}})(?!\d)\s*(?:号\s*)?(?:这个\s*|那个\s*)?{_MENTION_KW}",
+               re.IGNORECASE),
+    re.compile(rf"{_MENTION_KW}\s*[:：#]?\s*(?<!\d)(\d{{3,11}})(?!\d)", re.IGNORECASE),
+)
+#: 「部署账号」这个角色词也算点名（2026-11-05 多账号审查 B-12）：会话在成员账号上时说「看下
+#: 部署账号的 EC2」，原来认不出、照旧问成员账号。与 `ACCOUNT_CLEAR_WORDS` /
+#: `_ACCOUNT_SWITCH_DEFAULT` 里的「部署 / deploy」同源。
+#: ⚠️ **故意不收**「管理账号 / 主账号 / management account / payer account」：StackSets 委派
+#:    管理员部署时部署账号是工具账号，不是组织管理账号 —— 把这些词当部署账号就是猜错账号。
+#:    「默认账号」也不收：「默认账号密码策略」这类说法里它不是在点名。
+DEPLOY_ACCOUNT_MENTION_RE: re.Pattern = re.compile(
+    rf"部署(?:的)?\s*{_MENTION_KW}|\bdeploy(?:ment)?\s+(?:aws\s+)?account\b",
+    re.IGNORECASE)
+
+# --- 开案例时「指定账号」的那一截（2026-11-05 多账号审查 B-4 / B-5）----------------
+# 开案例这条路**不能**对整句做点名识别：正文里提到别的账号是很自然的写法
+# （「EC2 连不上，和 prod 账号那边现象一样」），原来会把整张工单改开到 prod。
+# 只认「在 X 账号开 / open a case in account X」这种**指定在哪开**的句式。
+# 这里只给出候选片段的位置，「片段里是不是真有一个已启用账号」由调用方用注册表判
+# （本模块零 AWS 依赖）；判中了，调用方再把这一截从主题里剪掉 ——「帮我在
+# 444455556666 开个案例」原来会开出主题就是这句命令的工单。
+_CASE_ACCT_KW = r"(?:账号|帳號|账户|帳戶|帐号)"
+_CASE_ACCT_FRAG = r"[^\s，,。:：;；、!！?？]{2,40}?"
+_CASE_ACCT_TAIL = r"(?:下面|下|里面|裡面|里|裡|上|中|那边|那邊)"
+_CASE_ACCOUNT_PHRASE_RES: tuple[re.Pattern, ...] = (
+    # 中文：在 / 用 / 给 X（账号）（下 / 里）—— 紧挨着开案例的动词（不吃动词本身）
+    re.compile(
+        rf"(?:在|用|给|給|于|於|到)\s*(?:{_CASE_ACCT_KW}\s*)?{_CASE_ACCT_FRAG}\s*(?:号\s*)?"
+        rf"{_CASE_ACCT_KW}?\s*{_CASE_ACCT_TAIL}?\s*(?:帮我|幫我|给我|給我|帮忙|幫忙)?\s*"
+        rf"(?=创建|創建|新建|新开|新開|开|開|提|报|報|建|申请|申請)"),
+    # 中文：命令参数开头的「在 X 账号」（`/开案例 在 prod 账号 EC2 连不上`）—— 必须带「账号」
+    re.compile(rf"^\s*(?:在|用|给|給|于|於)\s*{_CASE_ACCT_FRAG}\s*(?:号\s*)?{_CASE_ACCT_KW}"
+               rf"\s*{_CASE_ACCT_TAIL}?"),
+    # 英文：… case / ticket in|for|under|on (the) (aws) account X  /  … in X account
+    re.compile(
+        r"\b(?:case|ticket)\b(?P<p>\s+(?:in|for|under|on|against)\s+(?:the\s+)?(?:aws\s+)?"
+        r"(?:account\s*[:#]?\s*[\w\-]{2,40}|[\w\-]{2,40}\s+account)\b)",
+        re.IGNORECASE),
+)
+
+
+def case_account_phrases(text: str) -> list[tuple[int, int]]:
+    """开案例的原话里「指定在哪个账号开」的候选片段 `[(start, end), …]`（按出现顺序）。
+
+    纯函数、不判注册表：返回的只是**位置**，调用方拿片段去问「这里面点名了哪个账号」。
+    """
+    s = text or ""
+    out: list[tuple[int, int]] = []
+    for rx in _CASE_ACCOUNT_PHRASE_RES:
+        for m in rx.finditer(s):
+            span = m.span("p") if "p" in rx.groupindex else m.span()
+            if span[1] > span[0] and span not in out:
+                out.append(span)
+    return sorted(out)
+
+#: 「切到部署账号 / 切回默认账号」剪掉「账号」后剩下的那几个词 → 回部署账号。
+_ACCOUNT_SWITCH_DEFAULT = frozenset({"部署", "部署的", "默认", "默认的", "默認", "默認的",
+                                     "主", "deploy", "deployment", "default"})
+
+
+def parse_account_switch(text: str) -> str | None:
+    """「切到 X 账号」这类整句切换 → `account_reply` 的 arg；不是切换句 → `None`。
+
+    返回 `""` = 只说了「切换账号」没说切到哪 → 调用方列出可选账号。
+    """
+    s = re.sub(r"[\s。.!！吧呢~～]+$", "", (text or "").strip())
+    if not s or len(s) > 60:
+        return None
+    for pat in _ACCOUNT_SWITCH_NL:
+        m = pat.match(s)
+        if not m:
+            continue
+        arg = (m.group("arg") or "").strip().lower()
+        if arg in _ACCOUNT_SWITCH_DEFAULT:
+            return "default"
+        return arg
+    return None
+
+
 _INVESTIGATE_RE = _cmd(
     "investigate", "inv", "investigation", "调查", "調查", "排查", "深度调查",
     "深度調查",
@@ -377,6 +493,10 @@ def parse_command(text: str) -> Route:
     if m and _account_arg_ok(s, m.group("rest")):
         return Route(kind="account", form="command",
                      arg=(m.group("rest") or "").strip().lower())
+
+    sw = parse_account_switch(s)
+    if sw is not None:
+        return Route(kind="account", form="nl", arg=sw)
 
     for pat, canonical in _CASE_CMD_PATTERNS:
         m = pat.match(s)
@@ -550,10 +670,17 @@ def parse_investigation_ref(text: str) -> Route:
 _CASE_NOUN = r"(?:案例|工单|工單|support\s*case|case|ticket)"
 _CASE_NL_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
     # create — verb + noun, OR the standalone "转人工/找人工/联系支持" idioms.
+    # 2026-11-05 补的三种说法（698 现网 + 客户报「说了开 case 却直接交给了 DevOps Agent」）：
+    #   「报个 case」（动词 报；`(?<!汇|匯|简|簡)` 挡「汇报案例 / 简报案例」）、
+    #   「联系一下 AWS support」（原来只认「联系支持」，`一下` 和英文 support 都不收）、
+    #   「找 AWS 支持」（必须带 aws —— 光「找支持」太泛，「找支持的文档」不是要开案例）。
     (re.compile(
-        rf"(?:开|開|提|建|创建|創建|新建|提交|发起|發起|申请|申請)\s*(?:一个|一個|个|個)?\s*{_CASE_NOUN}"
+        rf"(?:开|開|提|建|创建|創建|新建|提交|发起|發起|申请|申請|(?<![汇匯简簡])[报報])"
+        rf"\s*(?:一个|一個|个|個)?\s*{_CASE_NOUN}"
         rf"|(?:转|轉|找)\s*人工"
-        rf"|联系\s*(?:aws\s*)?支持|聯繫\s*(?:aws\s*)?支持"
+        rf"|联系\s*(?:一下\s*)?(?:aws\s*)?(?:支持|support)"
+        rf"|聯繫\s*(?:一下\s*)?(?:aws\s*)?(?:支持|support)"
+        rf"|找\s*(?:一下\s*)?aws\s*(?:的\s*)?(?:支持|support)"
         rf"|\b(?:open|create|raise|file|submit)\s+(?:a\s+)?(?:new\s+)?(?:support\s+)?(?:case|ticket)\b"
         rf"|\bescalate\b|\btalk\s+to\s+(?:a\s+)?human\b",
         re.IGNORECASE), "case_create"),

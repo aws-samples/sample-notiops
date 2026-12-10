@@ -199,7 +199,8 @@ fi
 #
 # 官方安装器把 uv 放在 $HOME/.local/bin(部分平台 ~/.cargo/bin),而非交互式 shell 常常
 # 不在 PATH 里 —— 先捞一把再判定,避免"明明装了却说没装"。
-if [ "${SKIP_AGENT:-false}" != "true" ] && [ -d "$(cd "$(dirname "$0")" && pwd)/agent-build/NotiOpsWebChat" ]; then
+# REUSE_AGENT_RUNTIME=true 时不打 agent 包(见下面 Web Chat Agent 那一节),uv 用不上,不检查。
+if [ "${SKIP_AGENT:-false}" != "true" ] && [ "${REUSE_AGENT_RUNTIME:-false}" != "true" ] && [ -d "$(cd "$(dirname "$0")" && pwd)/agent-build/NotiOpsWebChat" ]; then
   if ! command -v uv >/dev/null 2>&1; then
     for _uv_dir in "$HOME/.local/bin" "$HOME/.cargo/bin"; do
       [ -x "$_uv_dir/uv" ] && { PATH="$_uv_dir:$PATH"; export PATH; break; }
@@ -1512,8 +1513,14 @@ fi
 # 拿到 Runtime ARN 后，下面 CDK 部署 WebChatStack 时通过 -c agentRuntimeArn 注入，
 # BFF 才会调真 agent（否则回退 echo）。agent 部署失败不阻断整体部署（web 端仍可用）。
 # 跳过：SKIP_AGENT=true ./setup.sh（仅部署 web 端 + echo BFF）。
+# 沿用：REUSE_AGENT_RUNTIME=true ./setup.sh（运维开关，默认关）—— 不构建、不校验依赖、不跑
+#   deploy_agent.sh（省掉 agent 打包和上百 MB 的 CodeZip 上传），Runtime ARN 从现网
+#   AgentCore-NotiOpsWebChat-default 栈的输出读。只适用于 agent 代码（agent/、agent-build/、
+#   core/、skills/）和多账号模式、成本 MCP 设置自上次完整部署以来都没变的升级。
+#   fail closed：读不到 ARN，或它不是本账号本区域的 AgentCore runtime ARN → 直接退出。
+#   绝不带着空 ARN 走到 CDK —— 那就是下面说的「部署成功但只回显」。
 #
-# AGENT_STATUS 记下这一步的**结局**（deployed / failed / no-arn / skipped / missing-dir）。
+# AGENT_STATUS 记下这一步的**结局**（deployed / reused / failed / no-arn / skipped / missing-dir）。
 # 为什么需要它：不带 ARN 的部署会一路成功到最后，脚本照常打印 Chat URL，而客户一提问
 # 只能拿到 echo 回显。那句 ⚠ 在几百行日志里翻不到 —— 所以结局要**带到最后的总结里**
 # 大声说一次（见文末 "Agent 未就绪" 块）。这条链上历史上有两个分支**完全不打印**：
@@ -1523,7 +1530,55 @@ fi
 AGENT_RUNTIME_ARN=""
 AGENT_ARN_FLAG=""
 AGENT_STATUS="skipped"
-if [ "${SKIP_AGENT:-false}" != "true" ] && [ -d "$PROJECT_ROOT/agent-build/NotiOpsWebChat" ]; then
+if [ "${REUSE_AGENT_RUNTIME:-false}" = "true" ]; then
+  echo ""
+  echo "  $(t "── 沿用现网 Web Chat Agent（REUSE_AGENT_RUNTIME=true：不构建、不上传 agent 包）──" "── Reusing the live Web Chat Agent (REUSE_AGENT_RUNTIME=true: no agent build, no package upload) ──")"
+  if [ "${SKIP_AGENT:-false}" = "true" ]; then
+    echo "  $(t "❌ SKIP_AGENT=true 和 REUSE_AGENT_RUNTIME=true 互相矛盾（前者让 BFF 回退 echo，后者沿用现网 agent）—— 只留一个再重跑。" "❌ SKIP_AGENT=true contradicts REUSE_AGENT_RUNTIME=true (the first puts the BFF on echo, the second keeps the live agent) -- keep only one and re-run.")" >&2
+    exit 1
+  fi
+  _reuse_stack="AgentCore-NotiOpsWebChat-default"
+  _reuse_err="${TMPDIR:-/tmp}/notiops-agent-reuse.err"
+  _reuse_arn=""
+  _reuse_why=""
+  rm -f "$_reuse_err"
+  if ! _reuse_arn=$(aws cloudformation describe-stacks --stack-name "$_reuse_stack" \
+         --region "$DEPLOY_REGION" \
+         --query "Stacks[0].Outputs[?contains(OutputKey,'RuntimeArn')].OutputValue | [0]" \
+         --output text 2>"$_reuse_err"); then
+    _reuse_arn=""
+    if grep -q "does not exist" "$_reuse_err" 2>/dev/null; then
+      _reuse_why="$(t "栈 $_reuse_stack 在 $DEPLOY_REGION 不存在（首装没有可沿用的 agent）" "stack $_reuse_stack does not exist in $DEPLOY_REGION (a first install has no agent to reuse)")"
+    else
+      _reuse_why="$(t "读不到栈 ${_reuse_stack}：" "cannot read stack ${_reuse_stack}: ")$(tr '\n' ' ' < "$_reuse_err" 2>/dev/null | cut -c1-200)"
+    fi
+  fi
+  rm -f "$_reuse_err"
+  # JMESPath 没命中时 --output text 打的是字面量 None，不是空串。
+  [ "$_reuse_arn" = "None" ] && _reuse_arn=""
+  _reuse_re="^arn:aws(-[a-z]+)*:bedrock-agentcore:${DEPLOY_REGION}:${CDK_ACCOUNT}:runtime/[A-Za-z0-9_-]+$"
+  if [ -n "$_reuse_why" ]; then
+    :
+  elif [ -z "$_reuse_arn" ]; then
+    _reuse_why="$(t "栈 $_reuse_stack 没有 RuntimeArn 输出" "stack $_reuse_stack has no RuntimeArn output")"
+  elif ! [[ "$CDK_ACCOUNT" =~ ^[0-9]{12}$ ]]; then
+    _reuse_why="$(t "取不到部署账号（sts get-caller-identity 失败），无法核对 ARN 属于哪个账号" "could not resolve the deploy account (sts get-caller-identity failed), so the ARN's account cannot be checked")"
+  elif ! [[ "$_reuse_arn" =~ $_reuse_re ]]; then
+    _reuse_why="$(t "输出的值不是本账号（${CDK_ACCOUNT}）本区域（${DEPLOY_REGION}）的 AgentCore runtime ARN：" "the output is not an AgentCore runtime ARN in this account (${CDK_ACCOUNT}) and region (${DEPLOY_REGION}): ")$_reuse_arn"
+  fi
+  if [ -n "$_reuse_why" ]; then
+    echo "  $(t "❌ REUSE_AGENT_RUNTIME=true，但拿不到可用的 agent Runtime ARN —— 已在部署前停下。" "❌ REUSE_AGENT_RUNTIME=true, but no usable agent Runtime ARN was found -- stopped before deploying.")" >&2
+    echo "     $(t "原因: " "Reason: ")$_reuse_why" >&2
+    echo "     $(t "不带 ARN 继续部署，Web Chat 会只回显你说的话，所以这里不继续。" "Deploying on without the ARN would leave Web Chat only echoing your message, so this run stops here.")" >&2
+    echo "     $(t "去掉 REUSE_AGENT_RUNTIME 重跑 ./setup.sh，做一次完整的 agent 部署。" "Re-run ./setup.sh without REUSE_AGENT_RUNTIME to do a full agent deployment.")" >&2
+    exit 1
+  fi
+  AGENT_RUNTIME_ARN="$_reuse_arn"
+  AGENT_ARN_FLAG="-c agentRuntimeArn=$AGENT_RUNTIME_ARN"
+  AGENT_STATUS="reused"
+  echo "  $(t "✓ 沿用现网 agent runtime，将注入 WebChatStack：" "✓ Reusing the live agent runtime, injecting into WebChatStack: ")$AGENT_RUNTIME_ARN"
+  echo "    $(t "agent 代码不会更新：只在 agent/、agent-build/、core/、skills/ 自上次完整部署以来没改过时用这个开关。" "The agent code is not updated: use this switch only when agent/, agent-build/, core/ and skills/ are unchanged since the last full deployment.")"
+elif [ "${SKIP_AGENT:-false}" != "true" ] && [ -d "$PROJECT_ROOT/agent-build/NotiOpsWebChat" ]; then
   echo ""
   echo "  $(t "── 部署 Web Chat Agent（AgentCore Runtime，约 5-10 分钟）──" "── Deploying Web Chat Agent (AgentCore Runtime, ~5-10 min) ──")"
   AGENT_ARN_FILE="${TMPDIR:-/tmp}/notiops-agent-arn.txt"
@@ -2395,6 +2450,12 @@ if [ -n "$AGENT_RUNTIME_ARN" ]; then
     # MERGE-PATCH 语义：只传我们确实拿到了的 key。URL 为空时**不传**这一项 ——
     # 传空串会把上一次装好的值显式清掉（见 backfill_runtime_env.sh 文件头「空值合法」）。
     [ -n "$COST_MCP_URL_OUT" ] && _bf_args+=("COST_AGENT_MCP_URL=${COST_MCP_URL_OUT%/}")
+    # REUSE_AGENT_RUNTIME=true 时 deploy_agent.sh 没跑，跨账号闸门没人按本次的部署模式重写。
+    # 在这里补写一次（规则同 deploy_agent.sh §5：多账号 → "1"，否则 → 空串），
+    # 免得从多账号改回单账号时闸门一直开着。
+    if [ "$AGENT_STATUS" = "reused" ]; then
+      _bf_args+=("NOTIOPS_ALLOW_CROSS_ACCOUNT=$([ "$ORG_MODE" = true ] && echo 1 || echo "")")
+    fi
     REGION="$DEPLOY_REGION" RT_ARN="$AGENT_RUNTIME_ARN" SET_IDLE="" UI_LANG="$UI_LANG" \
       bash "$PROJECT_ROOT/scripts/backfill_runtime_env.sh" "${_bf_args[@]}" \
       || echo "  $(t "⚠ 部署后 env 回填未完成(不阻断);运行时兜底仍生效,可稍后重跑 setup.sh。" "⚠ Post-deploy env backfill did not complete (non-blocking); runtime fallbacks still apply, you can re-run setup.sh later.")"
@@ -2846,7 +2907,8 @@ echo ""
 AGENTCORE_CLI_VERSION_EXPECTED="$(grep -oE 'AGENTCORE_CLI_VERSION:-[0-9]+\.[0-9]+\.[0-9]+' \
   "$PROJECT_ROOT/scripts/deploy_agent.sh" 2>/dev/null | head -1 | cut -d- -f2- || true)"
 [ -n "$AGENTCORE_CLI_VERSION_EXPECTED" ] || AGENTCORE_CLI_VERSION_EXPECTED="0.24.2"
-if [ "$AGENT_STATUS" != "deployed" ]; then
+# reused = REUSE_AGENT_RUNTIME=true 沿用了现网 runtime（ARN 已核对过），和 deployed 一样算就绪。
+if [ "$AGENT_STATUS" != "deployed" ] && [ "$AGENT_STATUS" != "reused" ]; then
   echo "  ┌──────────────────────────────────────────────────────────────────┐"
   echo "  $(t "  │ ⚠️  Agent 未就绪 —— Web Chat 现在只会【回显你说的话】!          │" "  │ ⚠️  AGENT NOT READY — Web Chat will only ECHO YOUR MESSAGE back!       │")"
   echo "  └──────────────────────────────────────────────────────────────────┘"
@@ -2888,7 +2950,7 @@ echo "$(t "下一步（全部从 Web Chat 进,不用记别的地址）: " "Next 
 echo ""
 echo "  $(t "1️⃣  打开 Web Chat(" "1️⃣  Open Web Chat (")$CHAT_URL$(t "),用 admin / 上述密码登录(首次登录需改密码)。" "), log in as admin with the password above (change it on first login).")"
 echo ""
-if [ "$AGENT_STATUS" = "deployed" ]; then
+if [ "$AGENT_STATUS" = "deployed" ] || [ "$AGENT_STATUS" = "reused" ]; then
   echo "  $(t "✅ 登录后即可直接用 —— 问答 / 故障调查 / 成本分析 / Support 案例," "✅ Ready to use right after login — Q&A / investigation / cost analysis / Support cases,")"
   echo "     $(t "默认操作【部署账号】本身,无需任何额外配置。左侧菜单能看到" "operating on the [deploy account] itself by default, no extra config. The left menu shows")"
   echo "     $(t "通知 / 调查 / 成本 / 案例,以及「更多」里的 巡检 / 技能 / 管理(各自按权限显示)。" "Notifications / Investigation / Cost / Cases, plus Inspection / Skills / Admin under \"More\" (each shown per permission).")"
@@ -3234,13 +3296,19 @@ if [ "$ORG_MODE" = true ]; then
       ONBOARD_SS_PARAMS+=("ParameterKey=EnableSupportCaseWrite,ParameterValue=$_prev_scw")
       echo "  $(t "保留既有 EnableSupportCaseWrite=" "Keeping existing EnableSupportCaseWrite=")$_prev_scw"
     fi
-    aws cloudformation update-stack-set \
+    # 🔴 `--operation-preferences`（2026-11-05 多账号审查 C-7）：不带的话是 AWS 默认的
+    #    FailureToleranceCount=0 / MaxConcurrentCount=1 —— 一个成员实例升级失败，这个 Region
+    #    后面的成员全停在旧模板，脚本照样打「✓ 已更新」，新权限按账号随机缺失。与
+    #    create-stack-instances（下面）和 stager（一键部署那条路）同一组值。
+    _ss_op=$(aws cloudformation update-stack-set \
       --stack-set-name "$STACKSET_NAME" $SS_CALL_AS \
       --template-body "file://$MEMBER_TEMPLATE" \
       --parameters "${ONBOARD_SS_PARAMS[@]}" \
       --capabilities CAPABILITY_NAMED_IAM \
-      --region "$DEPLOY_REGION" >/dev/null \
-      && echo "  $(t "✓ StackSet 已更新(既有实例将随 operation 滚动更新)" "✓ StackSet updated (existing instances roll out with the operation)")" \
+      --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100,RegionConcurrencyType=PARALLEL \
+      --region "$DEPLOY_REGION" --query OperationId --output text) \
+      && { echo "  $(t "✓ StackSet 已更新(既有实例将随 operation 滚动更新)" "✓ StackSet updated (existing instances roll out with the operation)")"
+           echo "    $(t "查看每个成员的结果: " "Per-member results: ")aws cloudformation list-stack-set-operation-results --stack-set-name $STACKSET_NAME --operation-id $_ss_op $SS_CALL_AS --region $DEPLOY_REGION"; } \
       || echo "  $(t "⚠ StackSet 更新失败(可能有进行中的 operation, 稍后重跑 setup.sh 即可)" "⚠ StackSet update failed (an operation may be in progress; just re-run setup.sh later)")"
   else
     echo "  $(t "创建 StackSet: " "Creating StackSet: ")$STACKSET_NAME"
@@ -3293,13 +3361,16 @@ if [ "$ORG_MODE" = true ]; then
 
   if aws cloudformation describe-stack-set --stack-set-name "$DA_STACKSET_NAME" $SS_CALL_AS \
        --region "$DEPLOY_REGION" >/dev/null 2>&1; then
-    aws cloudformation update-stack-set \
+    # `--operation-preferences`：同上（审查 C-7）。
+    _da_op=$(aws cloudformation update-stack-set \
       --stack-set-name "$DA_STACKSET_NAME" $SS_CALL_AS \
       --template-body "file://$DA_TEMPLATE" \
       --parameters "${DA_SS_PARAMS[@]}" \
       --capabilities CAPABILITY_NAMED_IAM \
-      --region "$DEPLOY_REGION" >/dev/null \
-      && echo "  $(t "✓ DevOps Agent StackSet 已更新" "✓ DevOps Agent StackSet updated")" \
+      --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100,RegionConcurrencyType=PARALLEL \
+      --region "$DEPLOY_REGION" --query OperationId --output text) \
+      && { echo "  $(t "✓ DevOps Agent StackSet 已更新" "✓ DevOps Agent StackSet updated")"
+           echo "    $(t "查看每个成员的结果: " "Per-member results: ")aws cloudformation list-stack-set-operation-results --stack-set-name $DA_STACKSET_NAME --operation-id $_da_op $SS_CALL_AS --region $DEPLOY_REGION"; } \
       || echo "  $(t "⚠ DevOps Agent StackSet 更新失败(可能有进行中的 operation)" "⚠ DevOps Agent StackSet update failed (an operation may be in progress)")"
   else
     aws cloudformation create-stack-set \
@@ -3326,11 +3397,21 @@ if [ "$ORG_MODE" = true ]; then
     ORG_TARGET_OUS=$(echo "$ORG_TARGET_OUS" | tr ';' ',' | tr ' ' ',' | tr -s ',' | sed 's/^,//;s/,$//')
     echo "  $(t "下发 Stack Instances 到: " "Deploying Stack Instances to: ")$ORG_TARGET_OUS(region: $DEPLOY_REGION)"
     OU_JSON=$(echo "$ORG_TARGET_OUS" | awk -F',' '{printf "["; for(i=1;i<=NF;i++){printf "%s\"%s\"", (i>1?",":""), $i}; printf "]"}')
+    # 🔴 委派管理员部署（工具账号 ≠ 管理账号）时，Target OU / 根会包含部署账号自己 ——
+    #    onboarding 栈落在部署账号上，它的两条转发规则让部署账号的每次调查出两张报告卡、
+    #    每个 Health 事件推两条（2026-11-05 多账号审查 C-8）。管理账号部署不受影响
+    #    （SERVICE_MANAGED 从不下发到管理账号），所以只在 DELEGATED_ADMIN 时排除。
+    #    模板里另有一道 `NotSystemAccount` 条件兜底。
+    TARGETS_JSON="{\"OrganizationalUnitIds\":$OU_JSON}"
+    if [ -n "$SS_CALL_AS" ] && [ -n "$CDK_ACCOUNT" ]; then
+      TARGETS_JSON="{\"OrganizationalUnitIds\":$OU_JSON,\"AccountFilterType\":\"DIFFERENCE\",\"Accounts\":[\"$CDK_ACCOUNT\"]}"
+      echo "  $(t "（排除部署账号自己: " "(excluding the deployment account itself: ")$CDK_ACCOUNT)"
+    fi
     aws cloudformation create-stack-instances \
       --stack-set-name "$STACKSET_NAME" $SS_CALL_AS \
-      --deployment-targets "{\"OrganizationalUnitIds\":$OU_JSON}" \
+      --deployment-targets "$TARGETS_JSON" \
       --regions "$DEPLOY_REGION" \
-      --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100 \
+      --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100,RegionConcurrencyType=PARALLEL \
       --region "$DEPLOY_REGION" >/dev/null \
       && echo "  $(t "✓ 已提交(异步执行, 可在 CloudFormation StackSets 控制台查看进度)" "✓ Submitted (runs asynchronously; track progress in the CloudFormation StackSets console)")" \
       || echo "  $(t "⚠ 提交失败(常见原因: 目标 OU 已有实例或有进行中的 operation)" "⚠ Submission failed (common causes: target OU already has instances, or an operation is in progress)")"

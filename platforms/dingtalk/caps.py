@@ -495,7 +495,7 @@ class DingtalkCaps(Caps):
         at = self._at(msg)
         self._send(dt_messages.answer_text(
             ack, msg.locale, state=state, elapsed=0, agent=agent,
-            account=msg.account_id, deploy=deploy_acct), at_user=at)
+            account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention), at_user=at)
 
         # 进度器。`ack` 传"还在查"而不是上面那句开场话（见 docstring 第 1 点）。
         # 进度消息**不 @** —— @ 一次是提醒，每条都 @ 是骚扰。
@@ -507,7 +507,7 @@ class DingtalkCaps(Caps):
                 steps=kw["steps"], state=kw["state"], elapsed=kw["elapsed"],
                 report_url=kw["report_url"],
                 agent=agent, sources=extra["sources"], usage=extra["usage"],
-                account=msg.account_id, deploy=deploy_acct,
+                account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention,
                 employee=extra["employee"]),
             send=self._send,
         )
@@ -616,7 +616,7 @@ class DingtalkCaps(Caps):
         self._send(dt_messages.text_message(
             body + "\n\n" + dt_messages.usage_footer(
                 msg.locale, agent=agent, usage=extra["usage"],
-                account=msg.account_id, deploy=deploy_acct,
+                account=msg.account_id, deploy=deploy_acct, account_mentioned=msg.account_from_mention,
                 employee=extra["employee"]),
             msg.locale), at_user=at)
 

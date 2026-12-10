@@ -108,6 +108,33 @@ export async function deploymentInfo() {
   return { accountId: id, accountName: name || "Management account" };
 }
 
+/**
+ * 注册表里**已启用**的成员账号 `[{accountId, accountName}]` —— 给逐轮点名（`account_mention.mjs`）
+ * 用的轻量版：每轮对话都会调一次，所以**不**做 `listAccounts()` 那些 Organizations 名回填 / OU
+ * 查询，名字只认注册表里登记的（与 IM `core/im_accounts.list_selectable()` 同一口径）。
+ * 不缓存：Web 上停用必须立刻生效。读不到 → `[]`（= 不做点名改写，照旧用会话账号）。
+ */
+export async function listEnabledMemberAccounts() {
+  try {
+    const r = await ddb.send(new QueryCommand({
+      TableName: TABLE,
+      IndexName: "GSI1",
+      KeyConditionExpression: "GSI1PK = :pk",
+      ExpressionAttributeValues: { ":pk": "accounts" },
+    }));
+    const self = await selfAccountId();
+    return (r.Items || [])
+      .filter((it) => it.enabled === true)
+      .map((it) => ({
+        accountId: String(it.account_id || it.GSI1SK || ""),
+        accountName: String(it.account_name || it.name || ""),
+      }))
+      .filter((a) => a.accountId && a.accountId !== self);
+  } catch {
+    return [];
+  }
+}
+
 export async function listAccounts() {
   try {
     const r = await ddb.send(new QueryCommand({

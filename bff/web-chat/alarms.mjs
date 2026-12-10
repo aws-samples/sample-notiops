@@ -108,6 +108,10 @@ export async function getAlarmOrgSummary(visibleSet) {
   // 可见性过滤在缓存读之后（缓存存全量，按用户过滤）
   await fillAccountNames(data.rows || []);
   if (!visibleSet || visibleSet === "*") return data;
-  const rows = (data.rows || []).filter((r) => !r.accountId || visibleSet.has(String(r.accountId)));
+  // ⚠️ 用 `isDeployment` 而不是 `!r.accountId`：上面已把部署账号行补成真实 id，`!r.accountId`
+  //    那条例外因此恒不成立 —— 受限用户的告警汇总里部署账号行被滤掉（2026-11-05 审查 A-4）。
+  //    与 `secops.mjs` / `eos.mjs` / `support.mjs` 同一个写法。
+  const rows = (data.rows || []).filter((r) => r.isDeployment || !r.accountId
+    || visibleSet.has(String(r.accountId)));
   return { ...data, rows };
 }

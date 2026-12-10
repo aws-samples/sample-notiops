@@ -59,7 +59,8 @@ _RUN_TYPES = ("high", "idle")
 _RUN_TYPE_LABEL = {"high": "高负载", "idle": "闲置"}
 
 #: 严重度展示顺序与图标（与 finding 行的 severity 取值一致）。
-_SEV_ICONS = (("CRITICAL", "🔴"), ("HIGH", "🟠"), ("MEDIUM", "🟡"), ("INFO", "🔵"))
+_SEV_ICONS = (("CRITICAL", "🔴 紧急"), ("HIGH", "🟠 高"), ("MEDIUM", "🟡 中"),
+              ("INFO", "🔵 提示"))
 
 
 def _load_secret(secret_arn: str) -> dict:
@@ -110,8 +111,8 @@ def _query_inspection_daily(report_date: date) -> dict | None:
         {"accounts": {
             "<account_id>": {
                 "runs": {"high": {"status": ..., "findings": int|None}, ...},
-                "open_by_severity": {"CRITICAL": 2, ...},
-                "judged": 3,          # 未关闭 finding 里判读已回来的条数
+                "open_by_severity": {"CRITICAL": 2, ...},   # 按**台**，每台取最严重的
+                "new_today": 1,       # 今天第一次发现的台数
             }, ...},
          "ran_any": bool}
     """
@@ -126,7 +127,7 @@ def _query_inspection_daily(report_date: date) -> dict | None:
 
         def _acct(acct: str) -> dict:
             return accounts.setdefault(acct, {
-                "runs": {}, "open_by_severity": {}, "judged": 0})
+                "runs": {}, "open_by_severity": {}, "new_today": 0})
 
         # ① 今天的 run 行（每类型每账号至多一行）
         ran_any = False
@@ -147,19 +148,29 @@ def _query_inspection_daily(report_date: date) -> dict | None:
         from shared.queries._client import config_table
         from inspection.adapters.accounts import enabled_accounts
 
+        # 🔴 2026-11：按**台**数，与看板一致（一台三个指标越线算一台，取最严重那条）。
+        #    改前按条数，群里写「未关闭风险 43」而看板写「43 台」以外的另一个数。
+        #    「判读已回 N」去掉了 —— 客户读不出它要自己做什么。换成「今天新发现 N 台」。
+        order = ("CRITICAL", "HIGH", "MEDIUM", "INFO")
+        today_iso = report_date.isoformat()
         for acct in enabled_accounts(config_table()):
             rec = _acct(acct)
-            for item in store.list_finding_items(acct):
+            worst: dict = {}            # 资源 → 最严重的档位序
+            fresh: set = set()
+            for i, item in enumerate(store.list_finding_items(acct)):
                 view = view_from_item(item)
-                if not view.is_open:
+                if not view.is_open or view.resource_missing_on:
                     continue
+                key = view.resource_key if view.instance_id else f"#{i}"
                 sev = str(item.get("severity") or "INFO").upper()
-                rec["open_by_severity"][sev] = (
-                    rec["open_by_severity"].get(sev, 0) + 1)
-                # 判读回来了 = 有 verdict（DA 判读）或有确定性结论（闸门）
-                if str(item.get("da_verdict") or "").strip() \
-                        or str(item.get("conclusion") or "").strip():
-                    rec["judged"] += 1
+                rank = order.index(sev) if sev in order else len(order) - 1
+                worst[key] = min(rank, worst.get(key, rank))
+                if view.first_seen_date[:10] == today_iso:
+                    fresh.add(key)
+            for rank in worst.values():
+                sev = order[rank]
+                rec["open_by_severity"][sev] = rec["open_by_severity"].get(sev, 0) + 1
+            rec["new_today"] = len(fresh)
 
         return {"accounts": accounts, "ran_any": ran_any}
     except Exception as e:
@@ -205,12 +216,16 @@ def _format_inspection_section(snapshot: dict | None, report_date: date) -> str:
         open_by_sev = rec.get("open_by_severity") or {}
         total_open = sum(open_by_sev.values())
         if total_open:
-            sev_text = " ".join(
-                f"{icon}{open_by_sev[sev]}"
+            sev_text = " · ".join(
+                f"{icon} {open_by_sev[sev]}"
                 for sev, icon in _SEV_ICONS if open_by_sev.get(sev))
-            lines.append(
-                f"  当前未关闭风险 **{total_open}**：{sev_text}"
-                f" ｜ 判读已回 {rec.get('judged', 0)}")
+            # ⚠️ 今天还没有一轮跑完时不写「今天新发现」—— 日报 02:00 发，巡检默认也是
+            #    02:00 起跑，那时写「今天新发现 0 台」会被读成「今天没有新问题」。
+            ran_today = any(
+                str((r or {}).get("status") or "") in ("success", "partial", "completed")
+                for r in (rec.get("runs") or {}).values())
+            fresh = (f" ｜ 今天新发现 {rec.get('new_today', 0)} 台" if ran_today else "")
+            lines.append(f"  未解决 **{total_open}** 台：{sev_text}{fresh}")
     lines.append("")
     return "\n".join(lines)
 

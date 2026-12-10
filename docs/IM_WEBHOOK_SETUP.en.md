@@ -368,7 +368,7 @@ it, it **says so** and then answers from your sentence alone — never silently.
 | **Signing Secret** | Basic Information → App Credentials | 32 hex characters |
 
 The "View the detailed setup steps" drawer on that page carries the same content as
-§2.1–§2.5 below. After a successful save, hit **"Test credentials"**: it calls `auth.test`,
+§2.1–§2.5 below. Once filled in, hit **"Test credentials"** — no need to save first: it tests the values in the form, so save once it passes. It calls `auth.test`,
 reports the workspace / bot name, and **names each missing Bot Token Scope** (derived from
 the `X-OAuth-Scopes` response header).
 
@@ -751,7 +751,7 @@ filling this in does not change that (see [DEPLOYMENT.en.md](DEPLOYMENT.en.md) �
 **In-group Q&A does not need this field** — that path uses the one-time session webhook
 from DingTalk's own callback, with zero extra configuration. Leaving it empty is fine.
 
-Once filled, click **Test credentials** on the admin console: it first fetches one access
+Once filled, click **Test credentials** on the admin console (no need to save first — it tests the values in the form): it first fetches one access
 token with the AppKey / AppSecret (the **authoritative** credential check), then, if a push
 URL is set, posts a real message to that group. A pass there only shows that the push URL and its
 security setting accepted **that** test message; with a custom keyword it does not prove that

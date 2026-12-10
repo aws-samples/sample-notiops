@@ -311,6 +311,91 @@ export function judgeInFlight(item) {
   return disp !== null && upd < disp;
 }
 
+/** 表格那一格 / IM 那一行放得下的长度。超出截断加「…」，全文在详情里。 */
+export const ADVICE_MAX_CHARS = 120;
+
+/**
+ * 从判读正文里取「AI 建议」那一句：`summary` 与第一条 `recommended_action`（2026-11）。
+ *
+ * ```
+ * summary: 引擎 CPU 已达 92%（阈值 80%），瓶颈是突发额度耗尽。   ← 可续行
+ * recommended_action:
+ * - action: 换到非突发规格（cache.m7g.large 一档）              ← 只取第一条
+ *   downtime: yes
+ * ```
+ *
+ * 🔴 列表原来只给 `has_judgment` 不给正文（每条 1~3KB），于是表格那一列只能写
+ *    「确有劣化 / 预期行为」这类分类词 —— 客户原话：「你凭什么帮客户定义」。
+ *    AI 真正有用的是原因和建议，这里把它们取出来，单条 ≤ 2×120 字。
+ *
+ * ⚠️ 与 `inspection/domain/advice.py::advice_from_body` 是同一份算法（IM 推送用），
+ *    两边由 `tests/fixtures/judgment_advice_cases.json` 钉住同输入同输出。
+ * ⚠️ 前端抽屉的 `parseJudgment` 拆的是全部字段；这里只要两句，不复用它（BFF 不依赖前端）。
+ * ⚠️ 拆不出来返回空串，**不**拿正文开头凑一句 —— 老格式 / 散文正文的开头往往是
+ *    「以下是对 3 条发现的分析」，放进表格比空着更糟。
+ */
+export function adviceOf(body) {
+  const out = { summary: "", action: "", downtime: "" };
+  let cur = "";
+  let inAction = false;     // 在第一条 action 里（续行接上去）
+  let actions = 0;
+  const plain = (s) => s.replace(/\*\*(.+?)\*\*/g, "$1").replace(/__(.+?)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1").trim();
+  const join = (a, b) => {
+    if (!a) return b;
+    const cjk = /[\u3000-\u9fff\uff00-\uffef]/;
+    return cjk.test(a.slice(-1)) || cjk.test(b[0] ?? "") ? a + b : `${a} ${b}`;
+  };
+  for (const raw of String(body || "").replace(/\r\n/g, "\n").split("\n")) {
+    if (!raw.trim() || /^#{1,6}\s/.test(raw)) continue;
+    const top = /^([a-z_]+):\s*(.*)$/.exec(raw);
+    if (top) {
+      cur = top[1];
+      inAction = false;
+      if (cur === "summary") out.summary = top[2].trim();
+      continue;
+    }
+    if (cur === "recommended_action") {
+      const item = /^\s*-\s+(.*)$/.exec(raw);
+      if (item) {
+        actions += 1;
+        inAction = actions === 1;
+        if (!inAction) continue;
+        const kv = /^([a-z_]+):\s*(.*)$/.exec(item[1]);
+        if (!kv) out.action = item[1].trim();
+        else if (kv[1] === "action") out.action = kv[2].trim();
+        else if (kv[1] === "downtime") out.downtime = kv[2].trim().toLowerCase();
+        continue;
+      }
+      if (!inAction) continue;
+      const sub = /^\s+([a-z_]+):\s*(.*)$/.exec(raw);
+      if (sub) {
+        if (sub[1] === "action") out.action = sub[2].trim();
+        else if (sub[1] === "downtime") out.downtime = sub[2].trim().toLowerCase();
+        continue;
+      }
+      out.action = join(out.action, raw.trim());
+      continue;
+    }
+    if (cur === "summary") out.summary = join(out.summary, raw.trim());
+  }
+  const clip = (s) => (s.length > ADVICE_MAX_CHARS ? `${s.slice(0, ADVICE_MAX_CHARS)}…` : s);
+  out.summary = clip(plain(out.summary));
+  out.action = clip(plain(out.action));
+  if (!["yes", "no", "unknown"].includes(out.downtime)) out.downtime = "";
+  return out;
+}
+
+/**
+ * 这一行的正文能不能当**本条**的结论用。
+ * 🔴 `parse_failed` / `partial` / `missing_section` 时 `da_body` 是整份报告原文，里面可能是
+ *    同批别的资源的分析（与前端 `judgementState` 的 `partial` 同一条判据）。
+ */
+function bodyIsOwn(item) {
+  const s = String(item?.da_parse_status || "");
+  return Boolean(item?.da_body) && (!s || s === "ok");
+}
+
 /**
  * `begins_with(SK, prefix)` 分页查询。
  *
@@ -549,6 +634,14 @@ export function shapeFinding(item, todayIso) {
     // ⚠️ 列表里**不带** da_body：判读全文每条 1~3KB，300 条就是 1MB 响应。
     //    详情页用 /inspection/finding 单独取。
     has_judgment: Boolean(item.da_body),
+    /**
+     * AI 建议（`adviceOf`）。只在正文**是这一条自己的**时给，否则三个都是空串。
+     * 表格那一列与 IM 推送读的是同一句话（Python 侧 `advice_from_body`）。
+     */
+    ...(() => {
+      const a = bodyIsOwn(item) ? adviceOf(item.da_body) : { summary: "", action: "", downtime: "" };
+      return { ai_summary: a.summary, ai_action: a.action, ai_downtime: a.downtime };
+    })(),
     /**
      * 派发时刻 / 结果落库时刻（epoch 秒）。前端拿前者把等了 30 分钟以上的
      * pending 升级成「比预期慢」（2026-10-10 review B8）。
@@ -954,15 +1047,33 @@ async function queryFindings(acct, { kind = "", severityMin = "", visible = null
   let judgeReady = {};
   /** 巡检 kill switch（`appconfig#inspection/enabled`）。读不到按开启（与 Python 同口径）。 */
   let inspectionEnabled = true;
+  /** 高负载页日历：最近 35 天每天的巡检情况（`runDaysOf`）。`null` = 读不到 / 不是高负载页。 */
+  let runDays = null;
   // ⚠️ `kind` 为空 = 总览调用。`getOverview` 自己拉 `getRuns(days:14)` 建 diff，
   //    **不读**这个字段 —— 为它发一次 Query 是纯浪费（算好了没人取）。
   if (kind) {
     const runType = kind === "high_load" ? "high" : "idle";
+    const calendar = kind === "high_load";
     try {
       // ⚠️ 8 天而不是 3 天：停更判据要「该类型最近一次正式轮」，周度调度下它可能
-      //    在 7 天前（review F-10）。
-      const { rows: runs, failed } = await fetchRuns(acct, { days: 8 });
+      //    在 7 天前（review F-10）。高负载页还要画 5 周日历，只查 high 一类、35 天。
+      const { rows: runs, failed } = await fetchRuns(acct, calendar
+        ? { days: CALENDAR_RUN_DAYS, runTypes: ["high"] } : { days: 8 });
       markStale(rows, runs);
+      if (calendar && !failed.high) {
+        // 「应该跑」的账号：单账号就是它；统一视图取已启用账号，再按可见集合收窄。
+        let accounts = acct ? [acct] : await allTriggerTargets();
+        if (!acct && visible && visible !== "*") {
+          accounts = accounts.filter((a) => visible.has(a));
+        }
+        const dates = [];
+        for (let i = CALENDAR_RUN_DAYS - 1; i >= 0; i--) dates.push(isoDaysAgo(i));
+        // 🔴 run 行也按可见账号过滤。`accounts` 取不到时 `runDaysOf` 退回「run 里出现过的
+        //    账号」—— 不先过滤的话，看不到的账号跑没跑会算进日历的计数里。
+        const mine = (!acct && visible && visible !== "*")
+          ? runs.filter((r) => visible.has(String(r.account_id || ""))) : runs;
+        runDays = runDaysOf(mine, { runType: "high", accounts, dates });
+      }
       // 该 kind 属于哪一轮：structural 与 idle 同属闲置轮（run_type=idle）。
       // ⚠️ 配置检查页里有两条规则（no_capacity_metadata / unsupported_engine）
       //    其实由**高负载轮**产出。这里仍按 idle 归类是有意的：前端的
@@ -1033,6 +1144,14 @@ async function queryFindings(acct, { kind = "", severityMin = "", visible = null
     inspection_enabled: inspectionEnabled,
     /** `{<账号>: {ok, reason}}`。见 `judgeReadiness`。 */
     judge_ready: judgeReady,
+    /**
+     * 读侧的「今天」（UTC，与 `first_seen_date` / `last_run_date` 同一个时钟）。
+     * 前端判「今天新发现 / 今天的值」用它，**不用浏览器的本地日期** —— 北京时间 0~8 点
+     * 浏览器已是明天，而巡检数据还是 UTC 的今天。
+     */
+    today: todayIso,
+    /** 高负载页日历。见 `runDaysOf`；其余页恒 `null`。 */
+    run_days: runDays,
   };
 }
 
@@ -1356,6 +1475,55 @@ export function collapseRuns(rows) {
   return (rows || []).filter((r) => best.get(`${r.run_type}#${r.run_date}#${r.account_id}`) === r);
 }
 
+/** 高负载页日历要的巡检记录天数。日历是 5 周、周日起头，最早一格最多是 34 天前。 */
+export const CALENDAR_RUN_DAYS = 35;
+
+/**
+ * 每天有几个账号跑过正式巡检（高负载页日历标「没有巡检」用，2026-11）。
+ *
+ * ```
+ * [{date, expected, ran, running, failed}]
+ *   expected  那天「应该跑」的账号数
+ *   ran       正式轮跑完了（success / partial）
+ *   running   正式轮还在跑
+ *   failed    正式轮失败
+ * ```
+ *
+ * 🔴 日历上「这天 0 台新发现」与「这天没巡检」必须分得开 —— 后者显示成 0 会让客户
+ *    以为那天没问题（R9.11 同一条要求，换成了按天的粒度）。
+ *
+ * ⚠️ 「应该跑」= 账号在窗口里**第一次有正式轮那天及以后**。新接入的账号在接入前
+ *    没有 run 行，按全部账号算的话日历前几周每格都挂「1 个账号没巡检」，而那几天它
+ *    还不存在。窗口里一次都没跑过的账号不计入（「从没跑过」由 `last_run` 那条说）。
+ * ⚠️ 试运行不算：它不更新发现，那天的日历数字与它无关。
+ */
+export function runDaysOf(runs, { runType = "high", accounts = null, dates = [] } = {}) {
+  const mine = collapseRuns((runs || []).filter(
+    (r) => r.run_type === runType && r.mode !== "dry_run"));
+  const status = new Map();             // `${date}#${acct}` → status
+  const first = new Map();              // acct → 窗口里最早的正式轮日期
+  for (const r of mine) {
+    const a = String(r.account_id || "");
+    status.set(`${r.run_date}#${a}`, String(r.status || ""));
+    if (!first.has(a) || r.run_date < first.get(a)) first.set(a, r.run_date);
+  }
+  const pool = Array.isArray(accounts) && accounts.length
+    ? accounts.map(String) : [...first.keys()];
+  return dates.map((d) => {
+    const out = { date: d, expected: 0, ran: 0, running: 0, failed: 0 };
+    for (const a of pool) {
+      if (!first.has(a) || first.get(a) > d) continue;
+      out.expected += 1;
+      const st = status.get(`${d}#${a}`);
+      if (st === undefined) continue;
+      if (st === "running") out.running += 1;
+      else if (st === "failed") out.failed += 1;
+      else out.ran += 1;
+    }
+    return out;
+  });
+}
+
 function shapeRun(item) {
   const stats = item.stats || {};
   const dispatch = item.dispatch || stats.dispatch || {};
@@ -1432,7 +1600,7 @@ export async function getRuns(accountId, { days = 14 } = {}) {
  *
  * @returns `{ rows, failed: {high: n, idle: n} }`
  */
-async function fetchRuns(accountId, { days = 14 } = {}) {
+async function fetchRuns(accountId, { days = 14, runTypes = RUN_TYPES } = {}) {
   // 🔴 `accountId === null` = **明确要跨账号**，跳过 resolveAccount。
   //
   //    下面那段查询早就支持跨账号（`acct` 为空时不加 SK 条件，而 run 记录的
@@ -1446,7 +1614,8 @@ async function fetchRuns(accountId, { days = 14 } = {}) {
   const n = Math.min(Math.max(Number(days) || 14, 1), 60);
   const jobs = [];
   const failed = Object.fromEntries(RUN_TYPES.map((rt) => [rt, 0]));
-  for (const rt of RUN_TYPES) {
+  // ⚠️ 只查要的那几类：高负载页的日历要 35 天，两类都查就是 70 次 Query。
+  for (const rt of RUN_TYPES.filter((x) => runTypes.includes(x))) {
     for (let i = 0; i < n; i++) {
       const pk = runPk(rt, isoDaysAgo(i));
       jobs.push(ddb.send(new QueryCommand({

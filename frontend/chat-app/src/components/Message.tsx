@@ -122,6 +122,41 @@ function successMsg(type: string, en: boolean): string {
   }
 }
 
+/**
+ * 写操作失败时卡片上那句话（2026-11-05 客户报「填完了点创建，说是没权限」）。
+ *
+ * 🔴 以前三张卡都是 `"未执行：" + (r.message || "已取消")`。而 BFF 的两道门禁（角色权限
+ *    `{error:"forbidden", required}`、账号可见性 `{error:"account_forbidden", account}`）
+ *    回的是 403 且**没有 `message`** —— 于是一个被权限挡掉的建案显示成「未执行：已取消」，
+ *    客户既不知道是哪一项权限、也不知道该找谁。这里按码说清楚，并给出下一步。
+ *    「已取消」只留给真正点了取消的那一种（没有 result）。
+ */
+function failureText(r: ProposedAction["result"], en: boolean): string {
+  const head = en ? "Not executed: " : "未执行：";
+  if (!r) return head + (en ? "cancelled" : "已取消");
+  if (r.error === "forbidden") {
+    return head + (en
+      ? `your role does not have the "${r.required || "required"}" permission. Ask an administrator to grant it under More → Admin → Roles (for example the support role).`
+      : `你的角色没有「${r.required || "所需"}」这项权限。请管理员在「更多 → 管理 → 角色」里授予（例如 support 角色）。`);
+  }
+  if (r.error === "account_forbidden") {
+    return head + (en
+      ? `your user is not allowed to see account ${r.account || ""}. Ask an administrator to add it under More → Admin → Accounts → visibility.`
+      : `你的用户不能访问账号 ${r.account || ""}。请管理员在「更多 → 管理 → 账户」的可见性里加上它。`);
+  }
+  if (r.code === "WriteNotGranted" || r.code === "AccessDeniedException") {
+    return head + (en
+      ? "the NotiOps role in that account has no AWS Support write permission (support:CreateCase). Update the member account stack with EnableSupportCaseWrite=true."
+      : "目标账号里的 NotiOps 角色没有 AWS Support 写权限（support:CreateCase）。请把该成员账号的栈更新为 EnableSupportCaseWrite=true。");
+  }
+  if (r.code === "cross_account_unavailable") {
+    return head + (en
+      ? "could not get credentials for that account (not onboarded, disabled, or its cross-account role is missing)."
+      : "拿不到该账号的访问凭证（未接入 / 已停用，或跨账号角色不在）。");
+  }
+  return head + (r.message || r.code || r.error || (en ? "failed" : "执行失败"));
+}
+
 const ACTION_TITLE: Record<string, { zh: string; en: string }> = {
   create_case: { zh: "创建 Support Case", en: "Create Support Case" },
   add_communication: { zh: "回复 Support Case", en: "Reply to Support Case" },
@@ -147,15 +182,46 @@ const ISSUE_TYPE_OPTS: { code: string; zh: string; en: string }[] = [
   { code: "service-limit-increase", zh: "提高服务限制", en: "Service limit increase" },
 ];
 
+/** 开案例 / 写操作卡的账号选项：部署账号第一，其余按号码排。拿不到部署账号号 = 空。
+ *  三张卡（可编辑建案 / 只读建案 / 回复关闭）共用这一份，免得各写一份、标签漂移。 */
+function caseAccountOptions(accounts: AccountInfo[] | undefined, deployAcct: string, en: boolean) {
+  return deployAcct
+    ? [{ id: deployAcct, label: `${deployAcct}${en ? " (deployment account)" : "(部署账号)"}` },
+       ...(accounts || [])
+         .filter((a) => a.accountId && a.accountId !== deployAcct)
+         .sort((a, b) => a.accountId.localeCompare(b.accountId))
+         .map((a) => ({ id: a.accountId,
+                        label: a.accountName ? `${a.accountId} · ${a.accountName}` : a.accountId }))]
+    : [];
+}
+
+/** 卡上那一行「账号：…」。`stamped` 空 = 部署账号。下拉没渲染 / 单账号部署时由调用方决定显不显示。 */
+function accountRowLabel(stamped: string, opts: { id: string; label: string }[], deployAcct: string) {
+  const id = stamped || deployAcct;
+  return (opts.find((o) => o.id === id) || { label: id }).label;
+}
+
 /**
  * 只读「创建支持案例 · 确认」卡（markdown 模版流程用）：agent 已解析模版 + 用真实目录校正好
  * 服务/类别,这里只展示让客户核对后确认建案(不可编辑;要改就返回改 markdown)。与可编辑
  * CaseFormCard 区分:这条不弹表单、不查目录,信息都由 agent 备好。
  */
-function CaseReviewCard({ action, onConfirm, onCancel, locale }: {
-  action: ProposedAction; onConfirm: () => void; onCancel: () => void; locale: string;
+function CaseReviewCard({ action, onConfirm, onCancel, locale, accounts, deployAccount }: {
+  /** `accountId` = 卡上账号下拉选中的账号（`undefined` = 下拉没渲染，宿主沿用 `action.account_id`）。 */
+  action: ProposedAction; onConfirm: (accountId?: string) => void; onCancel: () => void; locale: string;
+  accounts?: AccountInfo[]; deployAccount?: string;
 }) {
   const en = locale === "en";
+  /* 2026-11-05 审查 B-1：这张卡原来**不显示**目标账号、也没有下拉 —— 用户说「在 677 开个
+     case」，agent 盖的是会话账号的章，确认后案例开在部署账号，卡上一个字都看不出来。
+     现在与 CaseFormCard 同一个下拉，默认 = agent 盖的章（agent 已按用户点名解析）。 */
+  const deployAcct = String(deployAccount || "").trim();
+  const acctOptions = caseAccountOptions(accounts, deployAcct, en);
+  const showAcct = acctOptions.length >= 2;
+  const [acct, setAcct] = useState(() => {
+    const stamped = String(action.account_id || "").trim();
+    return stamped && acctOptions.some((o) => o.id === stamped) ? stamped : deployAcct;
+  });
   // 点过一次就锁死。建案是**不可逆**的：双击 = 真的开两个案例，而且第二次的结果会
   // 覆盖第一次，界面上只留一个 Case ID —— 用户不知道自己开了两个，AWS 侧却有两条。
   // done 由宿主在 await 之后才置上，所以那段时间必须由本地这一位挡住。
@@ -188,7 +254,7 @@ function CaseReviewCard({ action, onConfirm, onCancel, locale }: {
                 </div>
               )}
             </>
-          ) : ((en ? "Not executed: " : "未执行：") + (r?.message || (en ? "cancelled" : "已取消")))}
+          ) : (failureText(r, en))}
         </div>
       </div>
     );
@@ -200,6 +266,16 @@ function CaseReviewCard({ action, onConfirm, onCancel, locale }: {
         <span className="casecard-hint">{en ? "Review & confirm — created directly" : "核对后直接创建"}</span>
       </div>
       <div className="casecard-preview">
+        {showAcct && (
+          <label className="cf-field">
+            <span>{en ? "Open in which account" : "开到哪个账号"} *</span>
+            <select value={acct} onChange={(e) => setAcct(e.target.value)} disabled={sending}>
+              {acctOptions.map((o) => (
+                <option key={o.id} value={o.id}>{o.label}</option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="cf-prev-row"><b>{en ? "Subject" : "主题"}:</b> {String(p.subject || "")}</div>
         <div className="cf-prev-row"><b>{en ? "Case type" : "案例类型"}:</b> {itLabel}</div>
         <div className="cf-prev-row"><b>{en ? "Service" : "服务"}:</b> {String(p.service_name || p.service_code || "")}
@@ -212,7 +288,7 @@ function CaseReviewCard({ action, onConfirm, onCancel, locale }: {
           {/* 执行中连"取消"一起禁掉 —— 否则取消会把"已取消"盖到一个正在成功的写操作上。 */}
           <button className="actbtn cancel" disabled={sending} onClick={onCancel}>{en ? "Cancel" : "取消"}</button>
           <button className="actbtn confirm" disabled={!svcMatched || sending}
-            onClick={() => { setSending(true); onConfirm(); }}>
+            onClick={() => { setSending(true); onConfirm(showAcct ? acct : undefined); }}>
             {sending ? (en ? "Creating…" : "创建中…") : (en ? "Create case" : "确认创建")}</button>
         </div>
       </div>
@@ -226,6 +302,31 @@ function CaseReviewCard({ action, onConfirm, onCancel, locale }: {
  * 服务/类别下拉数据来自 BFF /support/services(describe-services,权威,不编造);
  * 提交时把编辑后的参数交给 onSubmit → 走确定性 /actions/execute 建 create_case。
  */
+/** 当前用户没有 `action:cases:create` 时替代建案表单的提醒（2026-11-05）。
+ *  以前表单照常弹出，客户把主题、服务、正文都填完、点了确认，才被 BFF 403 掉 ——
+ *  而那一下卡片上只显示「未执行：已取消」。 */
+function CaseNoPermissionCard({ locale, onCancel }: { locale: string; onCancel: () => void }) {
+  const en = locale === "en";
+  return (
+    <div className="casecard">
+      <div className="casecard-h">
+        <span className="casecard-badge">{en ? "Create support case" : "创建支持案例"}</span>
+        <span className="casecard-hint">{en ? "Not permitted for your role" : "你的角色没有这项权限"}</span>
+      </div>
+      <div className="casecard-preview">
+        <div className="cf-prev-row"><InfoCircle />{" "}
+          {en
+            ? "Your role does not include “Create Case” (action:cases:create), so a case can't be opened from here. Ask an administrator to grant it under More → Admin → Roles — the support role includes it."
+            : "你的角色不包含「创建案例」（action:cases:create）权限，所以不能从这里开案例。请管理员在「更多 → 管理 → 角色」里授予 —— support 角色自带这一项。"}
+        </div>
+        <div className="casecard-foot">
+          <button className="actbtn cancel" onClick={onCancel}>{en ? "Close" : "关闭"}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function CaseFormCard({ action, onSubmit, onCancel, locale, accounts, deployAccount }: {
   action: ProposedAction; onSubmit: (edited: Record<string, unknown>, accountId?: string) => void;
   onCancel: () => void; locale: string;
@@ -247,14 +348,7 @@ function CaseFormCard({ action, onSubmit, onCancel, locale, accounts, deployAcco
         可见性门禁（`index.mjs` 的 `accountCandidates`）—— 这个下拉让客户直接控制
         那个键，所以门禁是它的前置条件，不是可选加固。 */
   const deployAcct = String(deployAccount || "").trim();
-  const acctOptions = deployAcct
-    ? [{ id: deployAcct, label: `${deployAcct}${en ? " (deployment account)" : "(部署账号)"}` },
-       ...(accounts || [])
-         .filter((a) => a.accountId && a.accountId !== deployAcct)
-         .sort((a, b) => a.accountId.localeCompare(b.accountId))
-         .map((a) => ({ id: a.accountId,
-                        label: a.accountName ? `${a.accountId} · ${a.accountName}` : a.accountId }))]
-    : [];
+  const acctOptions = caseAccountOptions(accounts, deployAcct, en);
   // 只有一项的下拉是纯噪音 —— 单账号部署下整块不渲染，行为与改动前一致。
   const showAcct = acctOptions.length >= 2;
   const [acct, setAcct] = useState(() => {
@@ -289,17 +383,21 @@ function CaseFormCard({ action, onSubmit, onCancel, locale, accounts, deployAcco
   const [svcQuery, setSvcQuery] = useState("");
 
   // 拉服务目录(下拉数据源)。按 language 拉(label 本地化);失败→空(回退手填/仅现有值)。
+  // 🔴 按**选中的账号**拉（2026-11-05）：支持计划闸门按调用方账号判。以前不带账号 = 用部署
+  //    账号拉，部署账号没有计划时整张卡被换成「该账号暂不可用」，哪怕选的账号是 Enterprise。
+  //    账号下拉一换就重拉一次；部署账号传空串（BFF 用本地凭证）。
+  const catalogAcct = acct && acct !== deployAcct ? acct : "";
   useEffect(() => {
     let stop = false;
     setSvcLoading(true);
-    getSupportServices(language).then((res) => {
+    getSupportServices(language, catalogAcct).then((res) => {
       if (stop) return;
       setServices(res.services);
       setSvcUnavailable(res.unavailable || "");
       setSvcLoading(false);
     }).catch(() => { if (!stop) setSvcLoading(false); });
     return () => { stop = true; };
-  }, [language]);
+  }, [language, catalogAcct]);
 
   // 模型给的 service_code 可能是编造的(如 amazon-ec2,真实是 amazon-elastic-compute-cloud-linux)。
   // 目录加载后若当前 code 不在目录里 → 按 token 重叠做**最佳匹配**映射到真实 code;匹配不到则清空,
@@ -383,7 +481,7 @@ function CaseFormCard({ action, onSubmit, onCancel, locale, accounts, deployAcco
                 </div>
               )}
             </>
-          ) : ((en ? "Not executed: " : "未执行：") + (r?.message || (en ? "cancelled" : "已取消")))}
+          ) : (failureText(r, en))}
         </div>
       </div>
     );
@@ -400,10 +498,22 @@ function CaseFormCard({ action, onSubmit, onCancel, locale, accounts, deployAcco
           <span className="casecard-hint">{en ? "Not available in this account" : "该账号暂不可用"}</span>
         </div>
         <div className="casecard-preview">
+          {/* 多账号部署里留着账号下拉：选错了账号要能当场换一个（换了会按新账号重拉目录，
+              通了就回到正常的表单），而不是只能关掉卡片。 */}
+          {showAcct && (
+            <label className="cf-field">
+              <span>{en ? "Open in which account" : "开到哪个账号"} *</span>
+              <select value={acct} onChange={(e) => setAcct(e.target.value)}>
+                {acctOptions.map((o) => (
+                  <option key={o.id} value={o.id}>{o.label}</option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className="cf-prev-row"><InfoCircle />{" "}
             {en
-              ? "This account's support plan doesn't include AWS Support API access, so a case can't be opened from here — it needs Business, Enterprise On-Ramp, or Enterprise."
-              : "这个账号的支持计划不包含 AWS Support API 访问，因此无法从这里建案 —— 需要 Business、Enterprise On-Ramp 或 Enterprise 之一。"}
+              ? `This account${showAcct ? ` (${acct})` : ""}'s support plan doesn't include AWS Support API access, so a case can't be opened from here — it needs Business, Enterprise On-Ramp, or Enterprise.`
+              : `这个账号${showAcct ? `（${acct}）` : ""}的支持计划不包含 AWS Support API 访问，因此无法从这里建案 —— 需要 Business、Enterprise On-Ramp 或 Enterprise 之一。`}
           </div>
           <div className="cf-prev-row">
             {en
@@ -546,8 +656,9 @@ function CaseFormCard({ action, onSubmit, onCancel, locale, accounts, deployAcco
 }
 
 /** 写操作确认卡：展示将执行的操作 + 参数，需用户点确认才真执行（不可逆动作前必停）。 */
-function ActionCard({ action, onConfirm, onCancel, locale }: {
+function ActionCard({ action, onConfirm, onCancel, locale, accounts, deployAccount }: {
   action: ProposedAction; onConfirm: () => void; onCancel: () => void; locale: string;
+  accounts?: AccountInfo[]; deployAccount?: string;
 }) {
   const en = locale === "en";
   // 见 CaseReviewCard 上的说明：done 要等宿主 await 完才置上，这一位负责挡住这段窗口。
@@ -566,6 +677,15 @@ function ActionCard({ action, onConfirm, onCancel, locale }: {
         {/* 关键参数预览 */}
         <div className="actcard-params">
           {p.subject != null && <div><b>{en ? "Subject" : "标题"}:</b> {String(p.subject)}</div>}
+          {/* 回复 / 关闭只在案例所在的账号里有效（案例号是账号内的），所以这里**只显示、
+              不给改**：多账号部署里不写出来，用户看不出这次写操作落在哪个账号（审查 B-1）。 */}
+          {(() => {
+            const dep = String(deployAccount || "").trim();
+            const opts = caseAccountOptions(accounts, dep, en);
+            return opts.length >= 2
+              ? <div><b>{en ? "Account" : "账号"}:</b> {accountRowLabel(String(action.account_id || "").trim(), opts, dep)}</div>
+              : null;
+          })()}
           {p.case_id != null && <div><b>Case ID:</b> {String(p.case_id)}</div>}
           {p.severity_code != null && <div><b>{en ? "Severity" : "严重级别"}:</b> {String(p.severity_code)}</div>}
           {p.service_code != null && <div><b>{en ? "Service" : "服务"}:</b> {String(p.service_code)}</div>}
@@ -607,7 +727,7 @@ function ActionCard({ action, onConfirm, onCancel, locale }: {
               )}
             </>
           ) : (
-            (en ? "Not executed: " : "未执行：") + (r?.message || (en ? "cancelled" : "已取消"))
+            failureText(r, en)
           )}
         </div>
       )}
@@ -615,7 +735,10 @@ function ActionCard({ action, onConfirm, onCancel, locale }: {
   );
 }
 
-export default function Message({ m, onOpenSources, onOpenThinking, onConfirmAction, onCancelAction, onFollowup, accountLabel, accountIsMember, accounts, deployAccount }: {
+export default function Message({ m, onOpenSources, onOpenThinking, onConfirmAction, onCancelAction, onFollowup, accountLabel, accountIsMember, accounts, deployAccount, canCreateCase }: {
+  /** `false` = 当前用户没有 `action:cases:create`（宿主按 /me/capabilities 算）。
+   *  `undefined` = 不知道（能力集还没加载 / 老调用方）→ 照常给表单，后端把关。 */
+  canCreateCase?: boolean;
   m: ChatMessage;
   onOpenSources: (m: ChatMessage) => void;
   onOpenThinking?: (m: ChatMessage) => void;
@@ -736,16 +859,22 @@ export default function Message({ m, onOpenSources, onOpenThinking, onConfirmAct
             {!m.streaming && m.actions && m.actions.length > 0 && (
               <div className="action-cards">
                 {m.actions.map((a, i) => (
-                  a.type === "create_case_form"
+                  // 没有建案权限：还没执行过的建案卡换成提醒（执行过的照常显示结果）。
+                  (a.type === "create_case_form" || a.type === "create_case_review")
+                    && !a.done && canCreateCase === false
+                    ? <CaseNoPermissionCard key={i} locale={locale} onCancel={() => onCancelAction?.(i)} />
+                    : a.type === "create_case_form"
                     ? <CaseFormCard key={i} action={a} locale={locale}
                         accounts={accounts} deployAccount={deployAccount}
                         onSubmit={(edited, acctId) => onConfirmAction?.(i, edited, acctId)}
                         onCancel={() => onCancelAction?.(i)} />
                     : a.type === "create_case_review"
                     ? <CaseReviewCard key={i} action={a} locale={locale}
-                        onConfirm={() => onConfirmAction?.(i)}
+                        accounts={accounts} deployAccount={deployAccount}
+                        onConfirm={(acctId) => onConfirmAction?.(i, undefined, acctId)}
                         onCancel={() => onCancelAction?.(i)} />
                     : <ActionCard key={i} action={a}
+                        accounts={accounts} deployAccount={deployAccount}
                         onConfirm={() => onConfirmAction?.(i)}
                         onCancel={() => onCancelAction?.(i)} locale={locale} />
                 ))}

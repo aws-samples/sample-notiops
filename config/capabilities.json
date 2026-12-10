@@ -288,6 +288,12 @@
     { "key": "nav:security:guardduty", "level": "subtab", "parent": "nav:security", "title_zh": "GuardDuty", "title_en": "GuardDuty" },
     { "key": "nav:security:bulletins", "level": "subtab", "parent": "nav:security",
       "responseKey": "bulletins", "title_zh": "安全公告", "title_en": "Security Bulletins" },
+    { "key": "nav:security:findings", "level": "subtab", "parent": "nav:security",
+      "title_zh": "高危发现（全组织）", "title_en": "High-severity findings (org)",
+      "requiresEnv": "SECURITY_TABLE",
+      "_note": "安全日报一期（GuardDuty + Inspector，从委派管理员账号读全组织）。requiresEnv：表和 notiops-security-digest 函数只在 NotiOpsBackendStack 里，一键部署（方式 A）上 web-chat-core.ts 把 SECURITY_TABLE 置空，这一页整个不下发。行按账号可见性过滤（security_findings.mjs::rowVisible），没接入 NotiOps 的账号只给可见集合为 * 的人。refresh 只是异步触发一次只读采集，跟着这一页走，不单列 action。设置页在 /admin/security-services（nav:admin）。",
+      "routes": [{ "method": "GET", "pattern": "/security/findings$" },
+                 { "method": "POST", "pattern": "/security/findings/refresh$" }] },
 
     { "key": "nav:admin", "level": "tab", "viewState": "admin", "adminOnly": true,
       "title_zh": "管理", "title_en": "Admin",
